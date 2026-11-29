@@ -2,6 +2,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import sys
 
 import pytest
 
@@ -774,6 +775,7 @@ async def test_use_cassette_does_not_record_a_missing_cassette_in_ci(tmp_path, m
     assert len(load_model_calls(path)) == 2
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX permission bits")
 async def test_use_cassette_writes_a_file_others_can_read(tmp_path):
     path = tmp_path / "east.jsonl"
     old = os.umask(0o022)
