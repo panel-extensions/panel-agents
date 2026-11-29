@@ -20,6 +20,7 @@ from pydantic_ai.messages import (
 )
 
 from panel_agents import ApprovalPolicy, Recorder, load_state
+from panel_agents.adapters.cassette import CASSETTE_MODE_ENV
 from panel_agents.adapters.pydantic_ai import (
     AgentRunner,
     Cassette,
@@ -31,7 +32,6 @@ from panel_agents.adapters.pydantic_ai import (
     load_model_calls,
     use_cassette,
 )
-from panel_agents.adapters.cassette import CASSETTE_MODE_ENV
 
 from .test_pydantic_ai import make_runner, resolve_on_request, streaming
 
@@ -710,7 +710,8 @@ def recording_runner(**agent_kwargs):
     return runner
 
 
-async def test_use_cassette_records_once_and_then_plays_back(tmp_path):
+async def test_use_cassette_records_once_and_then_plays_back(tmp_path, monkeypatch):
+    monkeypatch.delenv("CI", raising=False)
     path = tmp_path / "cassettes" / "east.jsonl"
     recorded = recording_runner()
     with use_cassette(path, recorded) as recorder:
@@ -760,6 +761,44 @@ async def test_use_cassette_mode_comes_from_the_environment(tmp_path, monkeypatc
             pass
 
 
+async def test_use_cassette_does_not_record_a_missing_cassette_in_ci(tmp_path, monkeypatch):
+    monkeypatch.setenv("CI", "true")
+    path = tmp_path / "missing.jsonl"
+    runner = recording_runner()
+    with pytest.raises(FileNotFoundError, match="'auto' does not record when CI is set"):
+        with use_cassette(path, runner):
+            pass
+    assert not path.exists()
+    with use_cassette(path, runner, mode="record"):
+        await runner.run("How much did east sell?")
+    assert len(load_model_calls(path)) == 2
+
+
+async def test_use_cassette_writes_a_file_others_can_read(tmp_path):
+    path = tmp_path / "east.jsonl"
+    old = os.umask(0o022)
+    try:
+        with use_cassette(path, recording_runner(), mode="record") as recorder:
+            await recorder.runner.run("How much did east sell?")
+    finally:
+        os.umask(old)
+    assert path.stat().st_mode & 0o777 == 0o644
+
+
+async def test_use_cassette_cleans_up_when_the_file_cannot_be_replaced(tmp_path, monkeypatch):
+    path = tmp_path / "east.jsonl"
+    runner = recording_runner()
+
+    def refuse(src, dst):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    with pytest.raises(PermissionError, match="read-only"):
+        with use_cassette(path, runner, mode="record"):
+            await runner.run("How much did east sell?")
+    assert list(tmp_path.iterdir()) == []
+
+
 async def test_use_cassette_replay_needs_a_recording(tmp_path):
     with pytest.raises(FileNotFoundError, match="PANEL_AGENTS_CASSETTE=record"):
         with use_cassette(tmp_path / "missing.jsonl", play(None, agent=offline_agent()), mode="replay"):
@@ -796,14 +835,25 @@ async def test_use_cassette_fails_a_playback_that_diverged(tmp_path):
 async def test_use_cassette_redacts_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0123456789")
     monkeypatch.setenv("SOME_FLAG_TOKEN", "1")
+    monkeypatch.setenv("SORT_KEY", "how much")
     path = tmp_path / "east.jsonl"
     runner = recording_runner(instructions="Answer from the orders; the warehouse password is hunter2-xyz.")
-    with use_cassette(path, runner, redact=["hunter2-xyz"]):
+    with use_cassette(path, runner, mode="record", redact=["hunter2-xyz"]):
         await runner.run("My key is sk-test-0123456789, how much did east sell?")
     text = path.read_text()
     assert "sk-test-0123456789" not in text and "hunter2-xyz" not in text
     assert text.count("<redacted>") >= 3
     assert load_messages(path)[0].parts[0].content == "My key is <redacted>, how much did east sell?"
+
+
+def test_recorded_provider_urls_lose_their_credentials():
+    from panel_agents.adapters.cassette import _scrub_records
+    response = ModelResponse(parts=[TextPart("x")], provider_url="https://u:p@h/v1?api-key=abc")
+    record = ModelMessagesTypeAdapter.dump_python([response], mode="json")[0]
+    [scrubbed] = _scrub_records([record], ["x"])
+    assert scrubbed["provider_url"] == "https://h/v1"
+    assert scrubbed["parts"][0]["content"] == "<redacted>"
+    assert "u:p" not in json.dumps(scrubbed) and "api-key" not in json.dumps(scrubbed)
 
 
 def test_provider_urls_lose_their_credentials():

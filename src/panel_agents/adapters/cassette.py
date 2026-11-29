@@ -391,8 +391,9 @@ def _is_secret_name(name: str) -> bool:
 def _secrets(extra: Iterable[str], from_env: bool) -> list[str]:
     values = {value for value in extra if value}
     if from_env:
-        # Short values such as "1" or "true" are flags, and replacing them would mangle the trace.
-        values.update(value for name, value in os.environ.items() if _is_secret_name(name) and len(value) >= 8)
+        # Short values such as "1", "true" or a column name under SORT_KEY are not secrets, and replacing
+        # them everywhere would mangle the trace; provider keys are far longer.
+        values.update(value for name, value in os.environ.items() if _is_secret_name(name) and len(value) >= 16)
     return sorted(values, key=len, reverse=True)
 
 
@@ -418,6 +419,19 @@ def _scrub_url(url: Any) -> Any:
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+def _scrub_records(records: Iterable[dict[str, Any]], secrets: Sequence[str]) -> list[dict[str, Any]]:
+    scrubbed = []
+    for record in records:
+        if "provider_url" in record:
+            record = {**record, "provider_url": _scrub_url(record["provider_url"])}
+        scrubbed.append(_scrub(record, secrets))
+    return scrubbed
+
+
+def _in_ci() -> bool:
+    return os.environ.get("CI", "").strip().lower() not in ("", "0", "false", "no")
+
+
 def _write_atomically(path: Path, records: list[dict[str, Any]]):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -425,6 +439,10 @@ def _write_atomically(path: Path, records: list[dict[str, Any]]):
         with os.fdopen(fd, "w") as f:
             for record in records:
                 f.write(json.dumps(record) + "\n")
+        # mkstemp creates the file private to its owner; give it the mode a plain open() would.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)
@@ -451,14 +469,18 @@ def use_cassette(
     when *path* exists and records otherwise. When it is None, the
     ``PANEL_AGENTS_CASSETTE`` environment variable chooses, defaulting to
     ``"auto"``, so ``PANEL_AGENTS_CASSETTE=record pytest`` records every
-    cassette again.
+    cassette again. When the ``CI`` environment variable is set, as on
+    GitHub Actions and most other CI services, ``"auto"`` does not record
+    a missing cassette but raises ``FileNotFoundError``, so a mistyped
+    path or an uncommitted cassette fails the test instead of calling
+    the provider. ``mode="record"`` still records there.
 
     Recording runs the runner's own model and yields the
     ``ModelTraceRecorder``. The file is written when the block ends
     without an exception, replacing any earlier recording at once, so a
     failed recording never leaves a broken cassette behind. Before it is
     written, every string in ``redact`` and, with ``redact_env``, the
-    value of every environment variable with a word such as ``KEY``,
+    value, 16 characters or longer, of every environment variable with a word such as ``KEY``,
     ``APIKEY``, ``TOKEN``, ``SECRET``, ``PASSWORD`` or ``CREDENTIALS`` in
     its name, e.g. ``OPENAI_API_KEY``, is replaced by ``"<redacted>"``, and provider URLs lose their user
     info and query string. pydantic-ai keeps no HTTP headers in its
@@ -474,20 +496,25 @@ def use_cassette(
     mode = mode or os.environ.get(CASSETTE_MODE_ENV) or "auto"
     if mode not in _MODES:
         raise ValueError(f"The cassette mode must be one of {', '.join(map(repr, _MODES))}, not {mode!r}.")
-    if not hasattr(runner, "_trace_listeners"):
+    from .pydantic_ai import AgentRunner
+    if not isinstance(runner, AgentRunner):
         raise TypeError(f"use_cassette records and plays back an AgentRunner, not {type(runner).__name__}.")
     path = Path(path)
     if mode == "auto":
-        mode = "replay" if path.exists() else "record"
+        if path.exists():
+            mode = "replay"
+        elif _in_ci():
+            raise FileNotFoundError(
+                f"No cassette at {path} to play back, and 'auto' does not record when CI is set; commit the "
+                f"cassette, or record it with mode='record' or {CASSETTE_MODE_ENV}=record."
+            )
+        else:
+            mode = "record"
     if mode == "record":
         records: list[dict[str, Any]] = []
         with ModelTraceRecorder(runner, records.append, on_error="raise") as recorder:
             yield recorder
-        secrets = _secrets(redact, redact_env)
-        for record in records:
-            if "provider_url" in record:
-                record["provider_url"] = _scrub_url(record["provider_url"])
-        _write_atomically(path, [_scrub(record, secrets) for record in records])
+        _write_atomically(path, _scrub_records(records, _secrets(redact, redact_env)))
         return
     if not path.exists():
         raise FileNotFoundError(
@@ -503,5 +530,5 @@ def use_cassette(
     if check and (cassette.divergences or cassette.remaining):
         problems = [str(d) for d in cassette.divergences]
         if cassette.remaining:
-            problems.append(f"{cassette.remaining} of {len(cassette._responses)} recorded model calls were not played")
+            problems.append(f"{cassette.remaining} of {len(cassette.responses)} recorded model calls were not played")
         raise CassetteError(f"Playback of {path} did not match the recording:\n" + "\n".join(problems))

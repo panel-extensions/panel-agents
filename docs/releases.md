@@ -4,7 +4,7 @@
 
 ### Added
 
-- **Cassettes in tests:** `use_cassette(path, runner)` records a runner's model calls to a file the first time and plays them back from then on, with secrets scrubbed from the recording, a `PANEL_AGENTS_CASSETTE` environment variable to record again, and a failure when playback diverges.
+- **Cassettes in tests:** `use_cassette(path, runner)` records a runner's model calls to a file the first time and plays them back from then on, with secrets scrubbed from the recording, a `PANEL_AGENTS_CASSETTE` environment variable to record again, a failure when playback diverges, and no recording of a missing cassette on CI.
 
 ## 0.1.0
 
