@@ -29,7 +29,9 @@ from panel_agents.adapters.pydantic_ai import (
     artifact_return,
     load_messages,
     load_model_calls,
+    use_cassette,
 )
+from panel_agents.adapters.cassette import CASSETTE_MODE_ENV
 
 from .test_pydantic_ai import make_runner, resolve_on_request, streaming
 
@@ -694,3 +696,127 @@ async def test_playback_of_a_processor_that_summarizes_earlier_turns(tmp_path):
     replay, replayed = await play_regions(cassette, ["Totals?", "Again?"], _summarize_earlier_turns)
     assert replay.error is None and replayed == outputs
     assert (cassette.remaining, cassette.divergences) == (0, [])
+
+
+def offline_agent():
+    def unreachable(messages, info):
+        raise AssertionError("a replayed cassette called the agent's own model")
+    return make_agent(streaming(unreachable))
+
+
+def recording_runner(**agent_kwargs):
+    runner = make_runner(make_agent(streaming(provider, model_name="gpt-4o"), **agent_kwargs), approval_policy=ApprovalPolicy(["chart"]))
+    resolve_on_request(runner.state, approved=True, user="ann")
+    return runner
+
+
+async def test_use_cassette_records_once_and_then_plays_back(tmp_path):
+    path = tmp_path / "cassettes" / "east.jsonl"
+    recorded = recording_runner()
+    with use_cassette(path, recorded) as recorder:
+        assert isinstance(recorder, ModelTraceRecorder)
+        await recorded.run("How much did east sell?")
+    assert recorded._trace_listeners == []
+    assert len(load_model_calls(path)) == 2
+
+    played = play(None, agent=offline_agent())
+    with use_cassette(path, played) as cassette:
+        assert isinstance(cassette, Cassette)
+        await played.run("How much did east sell?")
+    assert summary(played.state) == summary(recorded.state)
+    assert (cassette.played, cassette.divergences) == (2, [])
+    assert played.run_kwargs == {}
+
+
+async def test_use_cassette_replaces_a_recording_only_when_the_block_succeeds(tmp_path):
+    path = tmp_path / "east.jsonl"
+    path.write_text("old\n")
+    runner = recording_runner()
+    with pytest.raises(RuntimeError, match="test failed"):
+        with use_cassette(path, runner, mode="record"):
+            await runner.run("How much did east sell?")
+            raise RuntimeError("test failed")
+    assert path.read_text() == "old\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["east.jsonl"]
+
+    with use_cassette(path, recording_runner(), mode="record") as recorder:
+        await recorder.runner.run("How much did east sell?")
+    assert len(Cassette.from_trace(path).responses) == 2
+
+
+async def test_use_cassette_mode_comes_from_the_environment(tmp_path, monkeypatch):
+    path = tmp_path / "east.jsonl"
+    await record(path)
+    before = path.read_text()
+    monkeypatch.setenv(CASSETTE_MODE_ENV, "record")
+    runner = recording_runner()
+    with use_cassette(path, runner) as recorder:
+        assert isinstance(recorder, ModelTraceRecorder)
+        await runner.run("How much did east sell?")
+    assert path.read_text() != before
+    monkeypatch.setenv(CASSETTE_MODE_ENV, "rewind")
+    with pytest.raises(ValueError, match="'auto', 'record', 'replay'"):
+        with use_cassette(path, runner):
+            pass
+
+
+async def test_use_cassette_replay_needs_a_recording(tmp_path):
+    with pytest.raises(FileNotFoundError, match="PANEL_AGENTS_CASSETTE=record"):
+        with use_cassette(tmp_path / "missing.jsonl", play(None, agent=offline_agent()), mode="replay"):
+            pass
+
+
+async def test_use_cassette_needs_a_runner(tmp_path):
+    with pytest.raises(TypeError, match="AgentRunner, not Agent"):
+        with use_cassette(tmp_path / "east.jsonl", offline_agent()):
+            pass
+
+
+async def test_use_cassette_fails_a_playback_that_left_calls_unplayed(tmp_path):
+    path = tmp_path / "east.jsonl"
+    await record(path, ["How much did east sell?", "And again?"])
+    runner = play(None, agent=offline_agent())
+    with pytest.raises(CassetteError, match="2 of 4 recorded model calls were not played"):
+        with use_cassette(path, runner):
+            await runner.run("How much did east sell?")
+    with use_cassette(path, runner, check=False) as cassette:
+        await runner.run("How much did east sell?")
+    assert cassette.remaining == 2
+
+
+async def test_use_cassette_fails_a_playback_that_diverged(tmp_path):
+    path = tmp_path / "east.jsonl"
+    await record(path)
+    runner = play(None, agent=make_agent(streaming(provider), orders={"east": [1], "west": [30]}))
+    with pytest.raises(CassetteError, match="tool_return of 'total'"):
+        with use_cassette(path, runner):
+            await runner.run("How much did east sell?")
+
+
+async def test_use_cassette_redacts_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0123456789")
+    monkeypatch.setenv("SOME_FLAG_TOKEN", "1")
+    path = tmp_path / "east.jsonl"
+    runner = recording_runner(instructions="Answer from the orders; the warehouse password is hunter2-xyz.")
+    with use_cassette(path, runner, redact=["hunter2-xyz"]):
+        await runner.run("My key is sk-test-0123456789, how much did east sell?")
+    text = path.read_text()
+    assert "sk-test-0123456789" not in text and "hunter2-xyz" not in text
+    assert text.count("<redacted>") >= 3
+    assert load_messages(path)[0].parts[0].content == "My key is <redacted>, how much did east sell?"
+
+
+def test_provider_urls_lose_their_credentials():
+    from panel_agents.adapters.cassette import _scrub_url
+    assert _scrub_url("https://me:pw@example.openai.azure.com/openai/v1?api-key=abc") == "https://example.openai.azure.com/openai/v1"
+    assert _scrub_url(None) is None
+
+
+@pytest.mark.parametrize("name, secret", [
+    ("OPENAI_API_KEY", True), ("ANTHROPIC_APIKEY", True), ("GITHUB_TOKEN", True), ("AWS_SECRET_ACCESS_KEY", True),
+    ("DB_PASSWORD", True), ("GOOGLE_APPLICATION_CREDENTIALS", True),
+    ("GIT_AUTHOR_NAME", False), ("KEYBOARD_LAYOUT", False), ("SSH_AUTH_SOCK", False), ("PWD", False),
+])
+def test_secret_environment_variable_names(name, secret):
+    from panel_agents.adapters.cassette import _is_secret_name
+    assert _is_secret_name(name) is secret
