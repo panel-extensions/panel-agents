@@ -14,16 +14,23 @@ collects every difference as a ``Divergence``. It raises
 longer offers, when the agent asks for more responses than were
 recorded and, by default, when the instructions or tools differ from
 the ones the recording was made with.
+
+``use_cassette`` wraps both sides for tests: it records a runner's
+model calls to a file the first time and plays them back from then on.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import os
-from collections.abc import AsyncIterator, Iterable, Sequence
-from contextlib import asynccontextmanager
+import re
+import tempfile
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from pydantic_ai import messages as _messages
@@ -41,9 +48,18 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_core import to_jsonable_python
 
 from ..recording import _describe
-from .model_trace import _FAILED_KEY, _METADATA_KEY, _REWIND_KEY, _conversation, _read, fingerprint
+from .model_trace import _FAILED_KEY, _METADATA_KEY, _REWIND_KEY, ModelTraceRecorder, _conversation, _read, fingerprint
 
-__all__ = ["Cassette", "CassetteError", "Divergence", "RecordedFailure"]
+__all__ = ["CASSETTE_MODE_ENV", "Cassette", "CassetteError", "Divergence", "RecordedFailure", "use_cassette"]
+
+CASSETTE_MODE_ENV = "PANEL_AGENTS_CASSETTE"
+
+_MODES = ("auto", "record", "replay")
+
+# Matched against each underscore-separated word, so GIT_AUTHOR_NAME or KEYBOARD_LAYOUT are not taken for secrets.
+_SECRET_WORD = re.compile(r"(API)?KEYS?|TOKENS?|SECRETS?|PASSWORDS?|PASSWD|CREDENTIALS?", re.IGNORECASE)
+
+_REDACTED = "<redacted>"
 
 # Output validator retries are RetryPromptParts without a tool in older pydantic-ai releases.
 _RetryFeedbackPart = getattr(_messages, "RetryFeedbackPart", None)
@@ -366,3 +382,153 @@ class Cassette(FunctionModel):
         recorded = self._play(_history(messages, run_context or _current_run_context()), model_request_parameters)
         model_settings, model_request_parameters = self.prepare_request(model_settings, model_request_parameters)
         yield CompletedStreamedResponse(recorded, model_request_parameters=model_request_parameters, replay_events=True)
+
+
+def _is_secret_name(name: str) -> bool:
+    return any(_SECRET_WORD.fullmatch(word) for word in name.split("_"))
+
+
+def _secrets(extra: Iterable[str], from_env: bool) -> list[str]:
+    values = {value for value in extra if value}
+    if from_env:
+        # Short values such as "1", "true" or a column name under SORT_KEY are not secrets, and replacing
+        # them everywhere would mangle the trace; provider keys are far longer.
+        values.update(value for name, value in os.environ.items() if _is_secret_name(name) and len(value) >= 16)
+    return sorted(values, key=len, reverse=True)
+
+
+def _scrub(value: Any, secrets: Sequence[str]) -> Any:
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, _REDACTED)
+        return value
+    if isinstance(value, dict):
+        return {key: _scrub(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub(item, secrets) for item in value]
+    return value
+
+
+def _scrub_url(url: Any) -> Any:
+    # A provider URL can carry credentials in its user info or query string, e.g. ``?api-key=...``.
+    if not isinstance(url, str):
+        return url
+    from urllib.parse import urlsplit, urlunsplit
+    parts = urlsplit(url)
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _scrub_records(records: Iterable[dict[str, Any]], secrets: Sequence[str]) -> list[dict[str, Any]]:
+    scrubbed = []
+    for record in records:
+        if "provider_url" in record:
+            record = {**record, "provider_url": _scrub_url(record["provider_url"])}
+        scrubbed.append(_scrub(record, secrets))
+    return scrubbed
+
+
+def _in_ci() -> bool:
+    return os.environ.get("CI", "").strip().lower() not in ("", "0", "false", "no")
+
+
+def _write_atomically(path: Path, records: list[dict[str, Any]]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+        # mkstemp creates the file private to its owner; give it the mode a plain open() would.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+@contextmanager
+def use_cassette(
+    path: str | os.PathLike,
+    runner: Any,
+    *,
+    mode: str | None = None,
+    strict: bool = False,
+    check_fingerprint: bool = True,
+    check: bool = True,
+    redact: Iterable[str] = (),
+    redact_env: bool = True,
+) -> Iterator[Cassette | ModelTraceRecorder]:
+    """
+    Record the model calls an ``AgentRunner`` makes inside the block to
+    *path*, or play them back from it, for tests that run an agent offline.
+
+    ``mode`` is ``"record"``, ``"replay"`` or ``"auto"``, which replays
+    when *path* exists and records otherwise. When it is None, the
+    ``PANEL_AGENTS_CASSETTE`` environment variable chooses, defaulting to
+    ``"auto"``, so ``PANEL_AGENTS_CASSETTE=record pytest`` records every
+    cassette again. When the ``CI`` environment variable is set, as on
+    GitHub Actions and most other CI services, ``"auto"`` does not record
+    a missing cassette but raises ``FileNotFoundError``, so a mistyped
+    path or an uncommitted cassette fails the test instead of calling
+    the provider. ``mode="record"`` still records there.
+
+    Recording runs the runner's own model and yields the
+    ``ModelTraceRecorder``. The file is written when the block ends
+    without an exception, replacing any earlier recording at once, so a
+    failed recording never leaves a broken cassette behind. Before it is
+    written, every string in ``redact`` and, with ``redact_env``, the
+    value, 16 characters or longer, of every environment variable with a word such as ``KEY``,
+    ``APIKEY``, ``TOKEN``, ``SECRET``, ``PASSWORD`` or ``CREDENTIALS`` in
+    its name, e.g. ``OPENAI_API_KEY``, is replaced by ``"<redacted>"``, and provider URLs lose their user
+    info and query string. pydantic-ai keeps no HTTP headers in its
+    messages, so none reach the file.
+
+    Playing back yields the ``Cassette``, passed to the runner as the
+    ``model`` of its ``run_kwargs`` for the duration of the block.
+    ``strict`` and ``check_fingerprint`` are passed on to it. With
+    ``check``, a block that ends without an exception raises
+    ``CassetteError`` if the playback diverged from the recording or left
+    recorded calls unplayed.
+    """
+    mode = mode or os.environ.get(CASSETTE_MODE_ENV) or "auto"
+    if mode not in _MODES:
+        raise ValueError(f"The cassette mode must be one of {', '.join(map(repr, _MODES))}, not {mode!r}.")
+    from .pydantic_ai import AgentRunner
+    if not isinstance(runner, AgentRunner):
+        raise TypeError(f"use_cassette records and plays back an AgentRunner, not {type(runner).__name__}.")
+    path = Path(path)
+    if mode == "auto":
+        if path.exists():
+            mode = "replay"
+        elif _in_ci():
+            raise FileNotFoundError(
+                f"No cassette at {path} to play back, and 'auto' does not record when CI is set; commit the "
+                f"cassette, or record it with mode='record' or {CASSETTE_MODE_ENV}=record."
+            )
+        else:
+            mode = "record"
+    if mode == "record":
+        records: list[dict[str, Any]] = []
+        with ModelTraceRecorder(runner, records.append, on_error="raise") as recorder:
+            yield recorder
+        _write_atomically(path, _scrub_records(records, _secrets(redact, redact_env)))
+        return
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No cassette at {path} to play back; record it with mode='record' or {CASSETTE_MODE_ENV}=record."
+        )
+    cassette = Cassette.from_trace(path, strict=strict, check_fingerprint=check_fingerprint)
+    run_kwargs = runner.run_kwargs
+    runner.run_kwargs = {**run_kwargs, "model": cassette}
+    try:
+        yield cassette
+    finally:
+        runner.run_kwargs = run_kwargs
+    if check and (cassette.divergences or cassette.remaining):
+        problems = [str(d) for d in cassette.divergences]
+        if cassette.remaining:
+            problems.append(f"{cassette.remaining} of {len(cassette.responses)} recorded model calls were not played")
+        raise CassetteError(f"Playback of {path} did not match the recording:\n" + "\n".join(problems))

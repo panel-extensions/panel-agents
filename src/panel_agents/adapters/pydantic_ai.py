@@ -59,7 +59,7 @@ from ..actions import Action, ActionRegistry
 from ..context import _scope
 from ..policy import ApprovalPolicy
 from ..recording import _dump_event
-from .cassette import Cassette, CassetteError, Divergence, RecordedFailure
+from .cassette import Cassette, CassetteError, Divergence, RecordedFailure, use_cassette
 from .model_trace import (
     _METADATA_KEY,
     ModelRequestSummary,
@@ -90,6 +90,7 @@ __all__ = [
     "load_model_calls",
     "merge_model_calls",
     "publish_artifact",
+    "use_cassette",
 ]
 
 _ARTIFACTS_KEY = "panel_agents.artifacts"

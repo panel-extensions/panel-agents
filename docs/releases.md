@@ -1,5 +1,11 @@
 # Release Notes
 
+## Unreleased
+
+### Added
+
+- **Cassettes in tests:** `use_cassette(path, runner)` records a runner's model calls to a file the first time and plays them back from then on, with secrets scrubbed from the recording, a `PANEL_AGENTS_CASSETTE` environment variable to record again, a failure when playback diverges, and no recording of a missing cassette on CI.
+
 ## 0.1.0
 
 First release of panel-agents. Since 0.1.0b0 the components have gained model call traces, undo and redo of runs and artifact versions, a model picker, a document layout, a resizable drawer and mentions in the chat input.

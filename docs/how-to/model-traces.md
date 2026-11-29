@@ -136,3 +136,27 @@ A cassette holds the model fixed and tests everything else. Each tool result, us
 A cassette also goes stale when the instructions or tools change, even if every result still matches. `AgentRunner` stores a `fingerprint` of the instructions, system prompts and tool schemas on each response, and the cassette raises `CassetteError` when the agent it plays to offers something else. Record the cassette again after such a change. For an agent whose instructions change from run to run, for example because they include the date, pass `check_fingerprint=False`; a mismatch is then reported as a divergence of kind `"fingerprint"`.
 
 Playback executes the agent's tools, so treat a cassette from someone else like any agent run: it runs under your approval policy and your tools' permissions. A trace recorded with `include_content=False` cannot be played back.
+
+## Record and replay in tests
+
+`use_cassette` does both sides for a test: it records the model calls a runner makes inside the block the first time and plays them back from then on, so the test calls the provider once and runs offline afterwards:
+
+```python
+from panel_agents.adapters.pydantic_ai import AgentRunner, use_cassette
+
+async def test_east_sales(agent, state):
+    runner = AgentRunner(agent, state, raise_errors=True)
+    with use_cassette("tests/cassettes/east-sales.jsonl", runner):
+        answer = await runner.run("How much did east sell?")
+    assert "65" in answer
+```
+
+The default mode, `"auto"`, plays the file back when it exists and records it otherwise. `mode="record"` always records with the runner's own model and `mode="replay"` always plays back, failing with `FileNotFoundError` when there is nothing to play. Without a `mode`, the `PANEL_AGENTS_CASSETTE` environment variable chooses, so `PANEL_AGENTS_CASSETTE=record pytest` records every cassette again after the agent changed.
+
+On CI, `"auto"` never records. When the `CI` environment variable is set, as it is on GitHub Actions and most other CI services, a missing cassette fails the test with `FileNotFoundError` instead of calling the provider, so a mistyped path or a cassette that was never committed cannot spend money or pass with a file nobody keeps. Record on CI on purpose with `mode="record"` or `PANEL_AGENTS_CASSETTE=record`.
+
+A recording is written when the block ends without an exception and replaces the earlier file in one step, so a test that fails while recording leaves the old cassette in place. Playback passes the `Cassette` to the runner as its `run_kwargs` model for the block, and fails the block with `CassetteError` when playback diverged from the recording or left recorded calls unplayed; pass `check=False` to inspect `divergences` and `remaining` yourself. `strict` and `check_fingerprint` are passed on to the cassette.
+
+Cassettes are usually committed, so the recording scrubs secrets before it is written. The value (16 characters or longer) of every environment variable with `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as a word of its name, such as `OPENAI_API_KEY` or `GITHUB_TOKEN`, and every string passed as `redact=[...]` is replaced by `<redacted>`, and provider URLs lose their user info and query string. pydantic-ai's messages hold no HTTP headers, so none reach the file. A secret that the agent sent to the model, for example in a prompt or a tool result, then differs from the recording on playback and shows as a divergence. Everything else the model saw is in the file: read a cassette before committing it, or pass `redact_env=False` and your own `redact` list when the environment holds long values that are not secret, since such a value under a name like `SORT_KEY` is replaced wherever it appears and then shows as a divergence on playback.
+
+Recording uses a `ModelTraceRecorder`, so `use_cassette` needs an `AgentRunner`; for a bare `Agent`, record through a runner and play back with `agent.override(model=Cassette.from_trace(path))`.
