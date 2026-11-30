@@ -110,13 +110,14 @@ class ToolCallState(param.Parameterized):
 
     status = param.Selector(
         default="pending",
-        objects=["pending", "awaiting_approval", "running", "success", "failed", "denied"],
+        objects=["pending", "awaiting_approval", "running", "success", "failed", "denied", "not_run"],
         doc="""
         pending: arguments are still streaming.
         awaiting_approval: the call is blocked on a human decision.
         running: arguments are complete and the tool is executing.
         success / failed: the tool returned or raised.
-        denied: a human rejected the call.""",
+        denied: a human rejected the call.
+        not_run: the run ended while the arguments were still streaming.""",
     )
 
     args_text = param.String(default="", doc="Raw JSON-encoded arguments as streamed.")
@@ -908,7 +909,11 @@ class RunState(param.Parameterized):
             self.messages = {**self.messages, message.message_id: message}
             self._add_item(message)
         for call in self.tool_calls.values():
-            if call.run_id == event.run_id and call.status in ("pending", "running"):
+            if call.run_id != event.run_id:
+                continue
+            if call.status == "pending":
+                call.param.update(status="not_run", ended_at=event.timestamp)
+            elif call.status == "running":
                 call.param.update(status="failed", error=call.error or event.message, ended_at=event.timestamp)
         for request in self.model_calls.values():
             if request.run_id == event.run_id and request.status == "running":

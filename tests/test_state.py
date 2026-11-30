@@ -152,3 +152,21 @@ def test_reset():
     state = RunState.from_events(run_events())
     state.reset()
     assert state.items == [] and state.events == [] and len(state.artifacts) == 0
+
+
+def test_run_error_marks_calls_that_never_started_as_not_run():
+    state = RunState.from_events([
+        ev.RunStarted(run_id="r", timestamp=1.0),
+        ev.ToolCallStart(tool_call_id="ran", tool_name="f", run_id="r", timestamp=1.0),
+        ev.ToolCallEnd(tool_call_id="ran", run_id="r"),
+        ev.ToolCallStart(tool_call_id="half", tool_name="g", run_id="r", timestamp=1.5),
+        ev.ToolCallArgs(tool_call_id="half", delta='{"sql": "SEL', run_id="r"),
+        ev.RunError(run_id="r", message="The model provider refused the request (400)", timestamp=2.0),
+    ])
+    ran, half = state.tool_calls["ran"], state.tool_calls["half"]
+    assert (ran.status, ran.error) == ("failed", "The model provider refused the request (400)")
+    assert (half.status, half.error, half.ended_at) == ("not_run", None, 2.0)
+    assert [i.content for i in state.items if getattr(i, "kind", None) == "error"] == [
+        "The model provider refused the request (400)"
+    ]
+    assert [e.item for e in state.span("r").errors if e.kind == "tool_call"] == [ran]

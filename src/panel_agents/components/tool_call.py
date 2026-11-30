@@ -29,12 +29,14 @@ _STEP_STATUS = {
     "success": "success",
     "failed": "failed",
     "denied": "failed",
+    "not_run": "pending",
 }
 
 _STATUS_BADGES = {
     "awaiting_approval": ("Needs approval", "warning"),
     "failed": ("Failed", "error"),
     "denied": ("Denied", "error"),
+    "not_run": ("Not run", "neutral"),
 }
 
 _EXPAND_ON = ("failed", "awaiting_approval")
@@ -77,6 +79,10 @@ _HEADER_CSS = """
 .tc-badge.warning {
   color: var(--mui-palette-warning-dark, #b26a00);
   background: rgba(var(--mui-palette-warning-mainChannel, 237 108 2) / 0.14);
+}
+.tc-badge.neutral {
+  color: var(--mui-palette-text-secondary, #666);
+  background: rgba(var(--mui-palette-text-primaryChannel, 0 0 0) / 0.08);
 }
 .tc-badge.error {
   color: var(--mui-palette-error-main, #d32f2f);
@@ -347,7 +353,7 @@ class ToolCallCard(Viewer):
             meta.append(f'<span class="tc-badge {kind}">{label}</span>')
         elif call.approval is not None and call.approval.status == "approved" and call.approval.edited:
             meta.append('<span class="tc-badge warning">Edited</span>')
-        if call.duration is not None:
+        if call.duration is not None and call.status != "not_run":
             meta.append(f'<span class="tc-duration">{_format_duration(call.duration)}</span>')
         parts.append(f'<span class="tc-meta">{"".join(meta)}</span>')
         cls = "tc-head" if self.collapsed else "tc-head expanded"

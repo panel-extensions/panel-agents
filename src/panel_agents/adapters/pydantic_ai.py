@@ -416,6 +416,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     _text_id: str | None = None
     _thinking_id: str | None = None
     _response_text_id: str | None = None
+    _handling_event: bool = False
 
     def encode_event(self, event: ev.Event) -> str:
         return f"data: {_dump_event(event)}\n\n"
@@ -425,8 +426,12 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
         return event
 
     async def handle_event(self, event: Any) -> AsyncIterator[ev.Event]:
-        async for e in super().handle_event(event):
-            yield self._stamp(e)
+        self._handling_event = True
+        try:
+            async for e in super().handle_event(event):
+                yield self._stamp(e)
+        finally:
+            self._handling_event = False
 
     async def before_stream(self) -> AsyncIterator[ev.Event]:
         yield ev.RunStarted(run_id=self.run_id, thread_id=self.thread_id, agent_name=self.agent_name, input=self.input)
@@ -491,7 +496,10 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
         yield ev.ToolCallArgs(tool_call_id=tool_call_id, delta=args)
 
     async def handle_tool_call_end(self, part: ToolCallPart) -> AsyncIterator[ev.Event]:
-        yield ev.ToolCallEnd(tool_call_id=part.tool_call_id)
+        # On a stream error pydantic-ai closes the open part itself, outside handle_event; its arguments
+        # never finished streaming, so the call stays pending and the RunError marks it not run.
+        if self._handling_event:
+            yield ev.ToolCallEnd(tool_call_id=part.tool_call_id)
 
     async def handle_deferred_tool_requests(self, event: DeferredToolRequestsEvent) -> AsyncIterator[ev.Event]:
         for call in event.requests.approvals:
