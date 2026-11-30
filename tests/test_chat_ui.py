@@ -314,3 +314,25 @@ def test_input_does_not_take_focus_back_after_a_run(page):
     wait_until(lambda: not state.running, page)
     page.wait_for_timeout(300)
     expect(approve).to_be_focused()
+
+
+def test_a_refusal_mid_tool_call_shows_the_call_as_not_run(page):
+    state = RunState(flush_interval=0)
+    chat = AgentChat(state)
+    state.add_user_message("Chart revenue", run_id="r")
+    state.apply_many([
+        ev.RunStarted(run_id="r"),
+        ev.ToolCallStart(tool_call_id="ran", tool_name="list_tables", run_id="r"),
+        ev.ToolCallEnd(tool_call_id="ran", run_id="r"),
+        ev.ToolCallStart(tool_call_id="half", tool_name="add_chart", run_id="r"),
+        ev.ToolCallArgs(tool_call_id="half", delta='{"title": "Rev', run_id="r"),
+    ])
+    serve_component(page, chat)
+
+    expect(page.locator(".tc-name", has_text="add_chart")).to_be_visible()
+    state.apply(ev.RunError(run_id="r", message="The model provider refused the request (400)"))
+
+    expect(page.locator(".tc-badge", has_text="Not run")).to_have_count(1)
+    expect(page.locator(".tc-badge", has_text="Failed")).to_have_count(1)
+    # One alert on the call that was running, one on the turn.
+    expect(page.locator(".MuiAlert-root", has_text="refused the request (400)")).to_have_count(2)

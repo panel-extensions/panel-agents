@@ -80,6 +80,7 @@ _BAR_CSS = """
 }
 .rt-bar.tool { background: var(--mui-palette-success-main, #2e7d32); opacity: 0.75; }
 .rt-bar.failed { background: var(--mui-palette-error-main, #d32f2f); }
+.rt-bar.not-run { background: var(--mui-palette-text-disabled, #9e9e9e); opacity: 0.75; }
 """
 
 _HIDDEN_CSS = """
@@ -449,6 +450,8 @@ class RunTrace(Viewer):
             kind = "tool" if isinstance(item, ToolCallState) else "model"
             if item.status in ("failed", "denied"):
                 kind += " failed"
+            elif item.status == "not_run":
+                kind += " not-run"
             label = escape(_format_duration(finish - begin), quote=True)
             bar.object = (
                 f'<div class="rt-track" title="{label}">'

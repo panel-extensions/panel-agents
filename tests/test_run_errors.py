@@ -63,7 +63,7 @@ def test_chat_renders_an_error_streamed_into_a_live_state():
 pytest.importorskip("pydantic_ai")
 
 from pydantic_ai import Agent  # noqa: E402
-from pydantic_ai.models.function import FunctionModel  # noqa: E402
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel  # noqa: E402
 
 from panel_agents.adapters.pydantic_ai import AgentRunner  # noqa: E402
 
@@ -136,3 +136,41 @@ def test_long_error_messages_are_cut():
 
     message = _error_message(RuntimeError("x" * 1000))
     assert len(message) == 300 and message.endswith("…")
+
+
+async def test_a_refusal_after_a_partial_tool_call_marks_the_call_not_run():
+    async def stream(messages, info):
+        yield {0: DeltaToolCall(name="run_query", json_args='{"sql": "SELECT', tool_call_id="c1")}
+        raise RuntimeError("provider refused the request")
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    def run_query(sql: str) -> str:
+        return sql
+
+    runner = AgentRunner(agent, RunState(flush_interval=0))
+    chat = AgentChat(runner=runner)
+    await runner.run("Hi")
+    (call,) = runner.state.tool_calls.values()
+    assert (call.tool_name, call.status, call.error) == ("run_query", "not_run", None)
+    assert _errors(runner.state) == [("provider refused the request", runner.run_id)]
+    assert isinstance(chat.feed.objects[-1].object, pmui.Alert)
+    assert RunState.from_events(runner.state.events).tool_calls[call.tool_call_id].status == "not_run"
+
+
+async def test_a_tool_that_raises_stays_failed():
+    async def stream(messages, info):
+        yield {0: DeltaToolCall(name="run_query", json_args='{"sql": "SELECT 1"}', tool_call_id="c1")}
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    def run_query(sql: str) -> str:
+        raise RuntimeError("database is gone")
+
+    runner = AgentRunner(agent, RunState(flush_interval=0))
+    await runner.run("Hi")
+    (call,) = runner.state.tool_calls.values()
+    assert call.status == "failed"
+    assert _errors(runner.state) == [("database is gone", runner.run_id)]

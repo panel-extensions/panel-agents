@@ -347,3 +347,16 @@ def test_a_collapsed_card_renders_its_result_once_opened(state):
     assert card._result.objects == [] and not card._result_section.visible
     card.collapsed = False
     assert len(card._result.objects) == 1 and card._result_section.visible
+
+
+def test_a_call_cut_off_by_a_run_error_shows_not_run_without_duration(state):
+    state.apply(ev.RunStarted(run_id="r"))
+    state.apply(ev.ToolCallStart(tool_call_id="t1", tool_name="run_query", run_id="r", timestamp=100.0))
+    state.apply(ev.ToolCallArgs(tool_call_id="t1", delta='{"sql": "SEL', run_id="r"))
+    card = ToolCallCard(state.tool_calls["t1"], state=state)
+    state.apply(ev.RunError(run_id="r", message="refused", timestamp=103.0))
+    assert "Not run" in card._header.object
+    assert "Failed" not in card._header.object
+    assert "tc-duration" not in card._header.object
+    assert card._step.status == "pending"
+    assert not card._error.visible
