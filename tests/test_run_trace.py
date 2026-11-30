@@ -242,3 +242,14 @@ def test_failed_model_calls_are_never_folded():
     assert group.calls == [state.model_calls["q2"], state.tool_calls["t1"]]
     # Without an answer, the totals go under the step group.
     assert group.message.footer_objects and not answered.visible
+
+
+def test_trace_draws_a_call_cut_off_by_a_run_error_as_not_run():
+    state = RunState()
+    state.apply(ev.RunStarted(run_id="r1", timestamp=100.0))
+    state.apply(ev.ToolCallStart(tool_call_id="t1", tool_name="run_query", run_id="r1", timestamp=100.0))
+    state.apply(ev.ToolCallArgs(tool_call_id="t1", delta='{"sql": "SEL', run_id="r1"))
+    state.apply(ev.RunError(run_id="r1", message="refused", timestamp=101.0))
+    trace = RunTrace(state, run_id="r1")
+    bar = trace._rows_by_key[(id(state.tool_calls["t1"]), 0)][1].object
+    assert 'class="rt-bar tool not-run"' in bar

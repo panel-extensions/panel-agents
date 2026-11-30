@@ -496,8 +496,8 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
         yield ev.ToolCallArgs(tool_call_id=tool_call_id, delta=args)
 
     async def handle_tool_call_end(self, part: ToolCallPart) -> AsyncIterator[ev.Event]:
-        # On a stream error pydantic-ai closes the open part itself, outside handle_event; its arguments
-        # never finished streaming, so the call stays pending and the RunError marks it not run.
+        # On a stream error pydantic-ai's error path calls handle_part_end directly, outside handle_event;
+        # the arguments never finished streaming, so the call stays pending and the RunError marks it not run.
         if self._handling_event:
             yield ev.ToolCallEnd(tool_call_id=part.tool_call_id)
 
