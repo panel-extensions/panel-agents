@@ -407,8 +407,9 @@ def test_clicking_a_link_action_closes_the_menu(page):
     wait_until(lambda: page.evaluate("location.hash") == "#docs", page)
 
 
+@pytest.mark.parametrize("primary", [None, "#0E7C86", "#7B1FA2"], ids=["pmui", "teal", "purple"])
 @pytest.mark.parametrize("theme", ["default", "dark"])
-def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(page, theme, monkeypatch):
+def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(page, theme, primary, monkeypatch):
     import panel as pn
     import panel_material_ui as pmui
     monkeypatch.setattr(pn.config, "theme", theme)
@@ -418,19 +419,23 @@ def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(p
         ModelChoice("beta-model", label="Beta", model=MODELS["beta-model"]),
         ModelChoice("bogus:model", label="Bogus"),
     ])
-    teal = "rgb(14, 124, 134)"
-    layout = pmui.Row(
-        pn.Spacer(width=400), picker,
-        theme_config={"palette": {"primary": {"main": "#0E7C86"}}},
-    )
+    config = {"palette": {"primary": {"main": primary}}} if primary else {}
+    layout = pmui.Row(pn.Spacer(width=400), picker, theme_config=config)
     serve_component(page, layout)
     button = page.get_by_role("button", name="Model: Alpha")
+    # The primary colour the theme gives the picker, so a hardcoded colour would not match it.
+    tint = button.evaluate(
+        "(el) => getComputedStyle(el).getPropertyValue('--mui-palette-primary-mainChannel').trim()"
+    )
+    if primary:
+        assert tint == " ".join(str(int(primary[i:i + 2], 16)) for i in (1, 3, 5))
+    main = f"rgb({tint.replace(' ', ', ')})"
     style = button.evaluate("(el) => { const s = getComputedStyle(el); return [s.color, s.backgroundColor, s.borderTopWidth, s.fontSize]; }")
-    assert style[0] == teal
-    assert style[1].startswith("rgba(14, 124, 134, 0.")
+    assert style[0] == main
+    assert style[1].startswith(f"rgba({tint.replace(' ', ', ')}, 0.")
     assert style[2] == "0px"
     assert style[3] == "13px"
-    assert button.locator(".pa-model-lead svg").evaluate("(svg) => getComputedStyle(svg).color") == teal
+    assert button.locator(".pa-model-lead svg").evaluate("(svg) => getComputedStyle(svg).color") == main
 
     button.click()
     listbox = page.get_by_role("listbox", name="Model")
@@ -440,8 +445,8 @@ def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(p
     assert abs((menu["x"] + menu["width"]) - (pill["x"] + pill["width"])) <= 1
     assert 300 <= menu["width"] <= 360
     alpha = listbox.get_by_role("option", name=re.compile("^Alpha"))
-    assert alpha.evaluate("(el) => getComputedStyle(el).backgroundColor").startswith("rgba(14, 124, 134, 0.")
-    assert alpha.locator(".pa-model-lead").evaluate("(el) => getComputedStyle(el).color") == teal
+    assert alpha.evaluate("(el) => getComputedStyle(el).backgroundColor").startswith(f"rgba({tint.replace(' ', ', ')}, 0.")
+    assert alpha.locator(".pa-model-lead").evaluate("(el) => getComputedStyle(el).color") == main
     sizes = alpha.evaluate("(el) => [...el.querySelectorAll('.pa-model-text > span')].map(s => getComputedStyle(s).fontSize)")
     assert sizes == ["14px", "12px"]
     bogus = listbox.get_by_role("option", name=re.compile("^Bogus"))
