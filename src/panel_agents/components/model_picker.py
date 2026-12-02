@@ -285,13 +285,18 @@ export function render({ model, el }) {
       text.append(primary)
       // In the pill's menu an unusable model shows only why, on one line, with the full text on hover.
       const terse = pill && o.reason
-      const meta = terse ? null : [o.detail, o.tag].filter(Boolean).join(" · ")
-      for (const [cls, line] of [["pa-model-secondary", meta], ["pa-model-secondary", o.reason ? null : o.description], ["pa-model-reason", o.reason]]) {
+      const meta = [o.detail, o.tag].filter(Boolean).join(" · ")
+      const lines = [
+        ["pa-model-secondary", terse ? null : meta],
+        ["pa-model-secondary", o.reason ? null : o.description],
+        ["pa-model-reason", o.reason],
+      ]
+      for (const [cls, line] of lines) {
         if (!line) { continue }
         const span = document.createElement("span")
         span.className = cls
         span.textContent = line
-        if (terse) { span.title = line }
+        if (terse) { span.title = [meta, line].filter(Boolean).join(" · ") }
         text.append(span)
       }
       item.append(lead, text)
@@ -461,11 +466,12 @@ _MENU_CSS = """
 .pa-model-button:hover { color: var(--mui-palette-text-primary, rgba(0, 0, 0, 0.87)); }
 .pa-model-button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 
-/* The pill: a tonal chip in the theme's primary colour, as tall as a small pmui Chip. */
+/* The pill: a tonal chip in the theme's primary colour, as tall as a small pmui Chip. Its text is
+   the primary pulled towards the text colour, so a dark primary stays readable in dark mode. */
 :host {
-  --pa-model-primary: var(--mui-palette-primary-main, #0072b5);
+  --pa-model-primary: color-mix(in srgb, var(--mui-palette-primary-main, #0072b5) 65%, var(--mui-palette-text-primary, #000));
   --pa-model-primary-rgb: var(--mui-palette-primary-mainChannel, 0 114 181);
-  --pa-model-tone: calc(var(--mui-palette-action-selectedOpacity, 0.08) + 0.04);
+  --pa-model-tone: var(--mui-palette-action-selectedOpacity, 0.08);
 }
 .pa-model-button.pa-pill, .pa-model-fixed.pa-pill {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 240px;
