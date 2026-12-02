@@ -11,7 +11,7 @@ from playwright.sync_api import expect
 from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
 
-from panel_agents import AgentDrawer, ModelChoice
+from panel_agents import AgentDrawer, ModelChoice, ModelPicker
 from panel_agents.adapters.pydantic_ai import AgentRunner
 
 pytestmark = pytest.mark.ui
@@ -218,7 +218,9 @@ COMPOSER_GAPS = """
   };
   const text = content(all.find(e => e.tagName === 'TEXTAREA' && e.offsetHeight));
   const picker = all.find(e => (e.classList.contains('pa-model-button') || e.classList.contains('pa-model-fixed')) && e.offsetHeight);
-  const last = picker ? content(picker) : text;
+  // The pill's outline, not its padded text, lines up with the text above it.
+  const outline = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, bottom: r.bottom }; };
+  const last = picker ? (picker.classList.contains('pa-pill') ? outline(picker) : content(picker)) : text;
   return [text.top - box.top, box.bottom - last.bottom, last.top - text.bottom, last.left - text.left];
 }
 """
@@ -262,3 +264,106 @@ def test_model_menu_opens_above_the_composer(page):
     menu = listbox.bounding_box()
     composer = page.locator(".MuiOutlinedInput-root").bounding_box()
     assert menu["y"] + menu["height"] <= composer["y"]
+
+
+def picker_drawer(models, actions=()):
+    runner = AgentRunner(Agent(MODELS["alpha-model"]))
+    return AgentDrawer(runner, open=True, chat_params={"models": models, "model_actions": list(actions)})
+
+
+CONTRAST = """
+(el) => {
+  const rgb = (c) => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+    return [...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+  };
+  const lum = (c) => {
+    const [r, g, b] = rgb(c).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  let node = el, bg = 'rgba(0, 0, 0, 0)';
+  while (node && (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent')) {
+    bg = getComputedStyle(node).backgroundColor;
+    node = node.parentElement || node.getRootNode().host;
+  }
+  const [a, b] = [lum(getComputedStyle(el).color), lum(bg)].sort((x, y) => y - x);
+  return (a + 0.05) / (b + 0.05);
+}
+"""
+
+
+@pytest.mark.parametrize("theme", ["default", "dark"])
+def test_the_pill_menu_lists_ids_tags_blocked_models_and_actions(page, theme, monkeypatch):
+    import panel as pn
+    monkeypatch.setattr(pn.config, "theme", theme)
+    clicked = []
+    models = [
+        ModelChoice("alpha-model", label="Alpha", tag="project default", model=MODELS["alpha-model"]),
+        "bogus:model",
+        ModelChoice("beta-model", label="Beta", description="Cheaper", model=MODELS["beta-model"]),
+    ]
+    actions = [
+        {"label": "Manage models in Admin", "icon": "tune", "on_click": lambda: clicked.append(True)},
+        {"label": "Docs", "href": "#models"},
+    ]
+    serve_component(page, picker_drawer(models, actions))
+    button = page.get_by_role("button", name="Model: Alpha")
+    expect(button).to_have_class(re.compile(r"\bpa-pill\b"))
+    expect(button.locator(".pa-model-lead svg")).to_have_count(1)
+    height = button.bounding_box()["height"]
+    assert 26 <= height <= 32
+
+    button.click()
+    listbox = page.get_by_role("listbox", name="Model")
+    alpha = listbox.get_by_role("option", name=re.compile("^Alpha"))
+    expect(alpha).to_have_attribute("aria-selected", "true")
+    expect(alpha).to_contain_text("alpha-model · project default")
+    expect(alpha.locator(".pa-model-lead svg")).to_have_count(1)
+    expect(listbox.get_by_role("option", name=re.compile("^Beta"))).to_contain_text("Cheaper")
+    broken = listbox.get_by_role("option", name=re.compile("^bogus:model"))
+    expect(broken).to_have_attribute("aria-disabled", "true")
+    expect(broken.locator(".pa-model-lead svg")).to_have_count(1)
+    reason = broken.locator(".pa-model-reason")
+    expect(reason).to_have_text("Unavailable: Unknown model: bogus:model")
+    assert reason.evaluate(CONTRAST) >= 4.5
+    group = page.get_by_role("group", name="Model actions")
+    expect(page.locator(".pa-model-divider")).to_be_visible()
+    expect(group.get_by_role("link", name="Docs")).to_have_attribute("href", "#models")
+
+    # Arrow keys skip the blocked model and run on into the actions; Enter runs one.
+    expect(alpha).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(listbox.get_by_role("option", name=re.compile("^Beta"))).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    manage = group.get_by_role("button", name="Manage models in Admin")
+    expect(manage).to_be_focused()
+    page.keyboard.press("Enter")
+    wait_until(lambda: clicked == [True], page)
+    expect(listbox).to_be_hidden()
+    expect(button).to_be_focused()
+    page.keyboard.press("Enter")
+    page.keyboard.press("End")
+    expect(group.get_by_role("link", name="Docs")).to_be_focused()
+    page.keyboard.press("Home")
+    expect(alpha).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(listbox).to_be_hidden()
+
+
+def test_a_single_model_with_actions_keeps_its_menu(page):
+    alpha = ModelChoice("alpha-model", label="Alpha", model=MODELS["alpha-model"])
+    serve_component(page, picker_drawer([alpha], [{"label": "Manage models", "href": "#admin"}]))
+    page.get_by_role("button", name="Model: Alpha").click()
+    expect(page.get_by_role("option", name=re.compile("^Alpha"))).to_be_visible()
+    expect(page.locator(".pa-model-fixed")).to_be_hidden()
+
+
+def test_the_compact_form_stays_available(page):
+    runner = AgentRunner(Agent(MODELS["alpha-model"]))
+    models = [ModelChoice(name, label=name.split("-")[0].title(), model=model) for name, model in MODELS.items()]
+    serve_component(page, ModelPicker(runner=runner, models=models, variant="compact"))
+    button = page.get_by_role("button", name="Model: Alpha")
+    expect(button).to_be_visible()
+    expect(button).not_to_have_class(re.compile(r"\bpa-pill\b"))
+    expect(button.locator(".pa-model-lead svg")).to_have_count(0)

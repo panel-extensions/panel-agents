@@ -1,5 +1,7 @@
 import asyncio
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("pydantic_ai")
@@ -116,7 +118,7 @@ def test_unusable_models_are_disabled_with_the_reason():
     assert picker.unavailable == {"bogus:x": "Unknown model: bogus:x", "bogus:y": "Unknown model: bogus:y"}
     assert picker._menu.options == [
         {"id": "bogus:x", "label": "bogus:x", "reason": "Unavailable: Unknown model: bogus:x"},
-        {"id": "test", "label": "Test", "description": "Free"},
+        {"id": "test", "label": "Test", "detail": "test", "description": "Free"},
         {"id": "bogus:y", "label": "bogus:y", "reason": "Unavailable: Unknown model: bogus:y"},
     ]
     assert picker._menu.visible and picker._menu.label == "Model"
@@ -181,3 +183,55 @@ def test_the_document_layout_has_the_picker_below_its_input():
     chat = AgentChat(runner=runner, layout="document", models=["test", "bogus:x"])
     assert chat.feed._widget.footer_objects == [chat.model_picker._menu]
     assert chat.model_id == "test" and runner.model == "test"
+
+
+def test_options_carry_the_id_tag_and_icon():
+    picker = ModelPicker(models=[
+        ModelChoice("openrouter:openai/gpt-6-luna", label="GPT-6 Luna", tag="project default", icon="neurology"),
+        "openai:a",
+    ])
+    assert picker._menu.options == [
+        {
+            "id": "openrouter:openai/gpt-6-luna", "label": "GPT-6 Luna", "detail": "openrouter:openai/gpt-6-luna",
+            "tag": "project default", "icon": "neurology",
+        },
+        {"id": "openai:a", "label": "openai:a"},
+    ]
+    assert ModelChoice.coerce({"id": "a", "tag": "default"}).tag == "default"
+
+
+def test_the_pill_is_the_default_and_the_compact_form_stays_available():
+    picker = ModelPicker(models=["a", "b"])
+    assert picker._menu.variant == "pill"
+    picker.variant = "compact"
+    assert picker._menu.variant == "compact"
+    assert ModelPicker(models=["a"], variant="compact")._menu.variant == "compact"
+
+
+def test_actions_are_listed_and_clicked_by_index():
+    clicked = []
+    picker = ModelPicker(models=["a", "b"], actions=[
+        {"label": "Manage models in Admin", "icon": "tune", "href": "/admin/ai"},
+        {"label": "Refresh", "on_click": lambda: clicked.append("refresh")},
+    ])
+    assert picker._menu.actions == [
+        {"label": "Manage models in Admin", "icon": "tune", "href": "/admin/ai"}, {"label": "Refresh"},
+    ]
+    picker._on_msg(SimpleNamespace(data={"action": 1}))
+    picker._on_msg(SimpleNamespace(data={"action": 0}))
+    picker._on_msg(SimpleNamespace(data={"action": 7}))
+    picker._on_msg(SimpleNamespace(data={"action": "1"}))
+    assert clicked == ["refresh"]
+    picker.actions = []
+    assert picker._menu.actions == []
+    with pytest.raises(ValueError):
+        ModelPicker(models=["a"], actions=[{"href": "/admin"}])
+
+
+def test_the_chat_passes_model_actions_to_its_picker():
+    runner = make_runner(Agent(answering("a")))
+    action = {"label": "Manage models", "href": "/admin/ai"}
+    chat = AgentChat(runner=runner, models=["test"], model_actions=[action])
+    assert chat.model_picker.actions == [action] and chat.model_picker._menu.actions == [action]
+    chat.model_actions = []
+    assert chat.model_picker._menu.actions == []

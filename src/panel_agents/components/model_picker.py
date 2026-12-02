@@ -1,9 +1,10 @@
 """
-A compact picker of the model an agent runs its next request with.
+A picker of the model an agent runs its next request with.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,12 +23,17 @@ class ModelChoice:
     optionally holds a ready-made model object the runner uses instead of
     the id, e.g. one with a custom provider; the id then only identifies
     the choice. ``description`` is a short hint, e.g. about cost or speed.
+    ``tag`` is a short note shown beside the id, e.g. ``"project
+    default"``, and ``icon`` the model's or provider's icon: SVG markup,
+    an image URL or a Material icon name.
     """
 
     id: str
     label: str | None = None
     description: str | None = None
     model: Any = None
+    tag: str | None = None
+    icon: str | None = None
 
     @property
     def name(self) -> str:
@@ -51,13 +57,45 @@ class ModelChoice:
 
 
 _MENU_ESM = """
-const CARET = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path fill="currentColor" d="M7 10l5 5 5-5z"/></svg>'
+const CARET = '<svg class="pa-model-caret" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">'
+  + '<path fill="currentColor" d="M7 10l5 5 5-5z"/></svg>'
 
 const WARNING = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">'
   + '<path fill="currentColor" d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>'
 
-const CHECK = '<svg class="pa-model-check" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">'
+const CHECK = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">'
   + '<path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>'
+
+const BLOCKED = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">'
+  + '<path fill="currentColor" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM4 12c0-4.42 3.58-8 8-8 1.85 0 3.55.63 4.9 1.69L5.69'
+  + ' 16.9A7.902 7.902 0 0 1 4 12zm8 8c-1.85 0-3.55-.63-4.9-1.69L18.31 7.1A7.902 7.902 0 0 1 20 12c0 4.42-3.58 8-8 8z"/></svg>'
+
+const MODEL = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">'
+  + '<path fill="currentColor" d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9'
+  + ' 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>'
+
+// An icon is SVG markup, an image URL or the name of a Material icon.
+const icon = (spec, fallback, size = 16) => {
+  const box = document.createElement("span")
+  box.className = "pa-model-icon"
+  box.setAttribute("aria-hidden", "true")
+  if (!spec) {
+    if (fallback) { box.insertAdjacentHTML("beforeend", fallback) }
+  } else if (spec.trim().startsWith("<svg")) {
+    box.insertAdjacentHTML("beforeend", spec)
+  } else if (["data:", "http:", "https:", "/", "."].some(p => spec.startsWith(p))) {
+    const img = document.createElement("img")
+    img.src = spec
+    img.alt = ""
+    img.width = img.height = size
+    box.append(img)
+  } else {
+    box.classList.add("pa-model-ligature")
+    box.style.fontSize = `${size}px`
+    box.textContent = spec
+  }
+  return box
+}
 
 const composerBox = (el) => {
   let node = el
@@ -79,13 +117,24 @@ export function render({ model, el }) {
   button.setAttribute("aria-expanded", "false")
   const current = document.createElement("span")
   current.className = "pa-model-current"
-  button.append(current)
+  const currentIcon = document.createElement("span")
+  currentIcon.className = "pa-model-lead"
+  button.append(currentIcon, current)
   button.insertAdjacentHTML("beforeend", CARET)
+  const popup = document.createElement("div")
+  popup.className = "pa-model-popup"
+  popup.hidden = true
   const list = document.createElement("div")
   list.className = "pa-model-list"
   list.setAttribute("role", "listbox")
-  list.hidden = true
-  // With a single model there is nothing to pick, so it is named in plain text where the button would be.
+  const divider = document.createElement("div")
+  divider.className = "pa-model-divider"
+  divider.setAttribute("role", "separator")
+  const actions = document.createElement("div")
+  actions.className = "pa-model-actions"
+  actions.setAttribute("role", "group")
+  popup.append(list, divider, actions)
+  // With a single model and no actions there is nothing to pick, so it is named in plain text where the button would be.
   // It takes the focus, so keyboard and screen reader users reach its id and why it is unavailable.
   const fixed = document.createElement("span")
   fixed.className = "pa-model-fixed"
@@ -98,7 +147,7 @@ export function render({ model, el }) {
   tip.setAttribute("role", "tooltip")
   tip.hidden = true
   fixed.setAttribute("aria-describedby", tip.id)
-  el.append(button, fixed, tip, list)
+  el.append(button, fixed, tip, popup)
 
   const showTip = () => {
     if (fixed.hidden || !tip.textContent) { return }
@@ -123,15 +172,21 @@ export function render({ model, el }) {
     }
   })
 
-  const items = () => [...list.querySelectorAll('[role="option"]')]
+  const usable = (i) => i.getAttribute("aria-disabled") !== "true"
+  const items = () => [...list.querySelectorAll('[role="option"]'), ...actions.querySelectorAll(".pa-model-action")]
 
   const update = () => {
     // A host may not apply the component's visibility, e.g. in a chat input's footer, so it hides itself too.
     const count = model.options.length
     el.style.display = count ? "" : "none"
+    const pill = model.variant === "pill"
+    button.classList.toggle("pa-pill", pill)
+    fixed.classList.toggle("pa-pill", pill)
+    popup.classList.toggle("pa-pill", pill)
     const option = model.options.find(o => o.id === model.value)
     current.textContent = option ? option.label : ""
-    const only = count === 1 ? model.options[0] : null
+    currentIcon.replaceChildren(...(pill ? [icon(option && option.icon, MODEL)] : []))
+    const only = count === 1 && !model.actions.length ? model.options[0] : null
     // Keep the focus where it was when the button turns into the label, or back.
     const active = el.getRootNode().activeElement
     const refocus = (only && active === button) || (!only && active === fixed)
@@ -142,7 +197,7 @@ export function render({ model, el }) {
       const name = document.createElement("span")
       name.className = "pa-model-sr"
       name.textContent = `${model.label}: `
-      const parts = [name, only.label]
+      const parts = pill ? [icon(only.icon, MODEL), name, only.label] : [name, only.label]
       if (only.reason) {
         const state = document.createElement("span")
         state.className = "pa-model-state"
@@ -152,7 +207,7 @@ export function render({ model, el }) {
       }
       fixed.replaceChildren(...parts)
       fixed.classList.toggle("pa-model-unavailable", Boolean(only.reason))
-      const details = [only.label === only.id ? null : only.id, only.reason || only.description]
+      const details = [only.detail, only.tag, only.reason || only.description]
       tip.textContent = details.filter(Boolean).join(" · ")
       // Named in full, since a description alone is announced unreliably.
       const state = only.reason ? " unavailable" : ""
@@ -165,87 +220,135 @@ export function render({ model, el }) {
     if (refocus) { (only ? fixed : button).focus() }
     button.setAttribute("aria-label", `${model.label}: ${option ? option.label : "none"}`)
     list.setAttribute("aria-label", model.label)
+    actions.setAttribute("aria-label", `${model.label} actions`)
     list.replaceChildren(...model.options.map(o => {
       const item = document.createElement("div")
       item.className = "pa-model-option"
       item.setAttribute("role", "option")
       item.dataset.id = o.id
       item.tabIndex = -1
-      item.setAttribute("aria-selected", String(o.id === model.value))
+      const selected = o.id === model.value
+      item.setAttribute("aria-selected", String(selected))
+      const lead = document.createElement("span")
+      lead.className = "pa-model-lead"
+      lead.insertAdjacentHTML("beforeend", o.reason ? BLOCKED : selected ? CHECK : "")
       const text = document.createElement("span")
       text.className = "pa-model-text"
       const primary = document.createElement("span")
       primary.className = "pa-model-primary"
       primary.textContent = o.label
       text.append(primary)
-      const secondary = o.reason || o.description
-      if (secondary) {
-        const line = document.createElement("span")
-        line.className = "pa-model-secondary"
-        line.textContent = secondary
-        text.append(line)
+      const meta = [o.detail, o.tag].filter(Boolean).join(" · ")
+      for (const [cls, line] of [["pa-model-secondary", meta], ["pa-model-secondary", o.reason ? null : o.description], ["pa-model-reason", o.reason]]) {
+        if (!line) { continue }
+        const span = document.createElement("span")
+        span.className = cls
+        span.textContent = line
+        text.append(span)
       }
-      item.append(text)
-      if (o.id === model.value) { item.insertAdjacentHTML("beforeend", CHECK) }
+      item.append(lead, text)
       if (o.reason) { item.setAttribute("aria-disabled", "true") }
       return item
     }))
+    actions.replaceChildren(...model.actions.map((a, index) => {
+      const item = document.createElement(a.href ? "a" : "button")
+      item.className = "pa-model-action"
+      item.tabIndex = -1
+      if (a.href) {
+        item.href = a.href
+        if (a.target) { item.target = a.target }
+      } else {
+        item.type = "button"
+      }
+      item.dataset.index = index
+      const lead = document.createElement("span")
+      lead.className = "pa-model-lead"
+      if (a.icon) { lead.append(icon(a.icon, null, 18)) }
+      const text = document.createElement("span")
+      text.className = "pa-model-primary"
+      text.textContent = a.label
+      item.append(lead, text)
+      return item
+    }))
+    divider.hidden = actions.hidden = !model.actions.length
   }
 
   const close = (refocus) => {
-    if (list.hidden) { return }
-    list.hidden = true
+    if (popup.hidden) { return }
+    popup.hidden = true
     button.setAttribute("aria-expanded", "false")
     if (refocus) { button.focus() }
   }
   const open = () => {
     const rect = button.getBoundingClientRect()
     const anchor = composerBox(el)?.getBoundingClientRect()
-    list.hidden = false
-    const width = list.getBoundingClientRect().width
-    const left = anchor ? anchor.left : rect.left
-    const top = anchor ? anchor.top - 6 : rect.top - 4
-    list.style.left = `${Math.max(8, Math.min(left, window.innerWidth - width - 8))}px`
-    list.style.bottom = `${window.innerHeight - top}px`
+    popup.hidden = false
+    const { width, height } = popup.getBoundingClientRect()
+    const pill = model.variant === "pill"
+    let left = pill ? rect.right - width : (anchor ? anchor.left : rect.left)
+    popup.style.left = `${Math.max(8, Math.min(left, window.innerWidth - width - 8))}px`
+    // Below the button when it fits, as on a page; else above the composer, as in a chat docked at the bottom.
+    if (pill && rect.bottom + 4 + height + 8 <= window.innerHeight) {
+      popup.style.top = `${rect.bottom + 4}px`
+      popup.style.bottom = ""
+    } else {
+      const top = anchor ? anchor.top - 6 : rect.top - 4
+      popup.style.top = ""
+      popup.style.bottom = `${window.innerHeight - top}px`
+    }
     button.setAttribute("aria-expanded", "true")
-    const target = items().find(i => i.getAttribute("aria-selected") === "true") || items().find(i => i.getAttribute("aria-disabled") !== "true")
+    const all = items()
+    const target = all.find(i => i.getAttribute("aria-selected") === "true") || all.find(usable)
     if (target) { target.focus() }
   }
   const pick = (item) => {
-    if (!item || item.getAttribute("aria-disabled") === "true") { return }
+    if (!item || !usable(item)) { return }
+    if (item.classList.contains("pa-model-action")) {
+      model.send_msg({ action: Number(item.dataset.index) })
+      close(true)
+      return
+    }
     model.value = item.dataset.id
     close(true)
   }
 
-  button.addEventListener("click", () => list.hidden ? open() : close(true))
+  button.addEventListener("click", () => popup.hidden ? open() : close(true))
   // Handled here, since a host such as a chat input may cancel Enter before it becomes a click.
   button.addEventListener("keydown", (e) => {
     if (["ArrowUp", "ArrowDown", "Enter", " "].includes(e.key)) {
       e.preventDefault()
       e.stopPropagation()
-      if (list.hidden) { open() } else if (e.key === "Enter" || e.key === " ") { close(true) }
+      if (popup.hidden) { open() } else if (e.key === "Enter" || e.key === " ") { close(true) }
     }
   })
-  list.addEventListener("click", (e) => pick(e.target.closest('[role="option"]')))
-  list.addEventListener("keydown", (e) => {
+  popup.addEventListener("click", (e) => {
+    const item = e.target.closest('[role="option"], .pa-model-action')
+    // A link navigates by itself.
+    if (item && item.tagName === "A") { close(false); return }
+    pick(item)
+  })
+  popup.addEventListener("keydown", (e) => {
     e.stopPropagation()
+    const active = el.getRootNode().activeElement
     if (e.key === "Home" || e.key === "End") {
       e.preventDefault()
-      const usable = items().filter(i => i.getAttribute("aria-disabled") !== "true")
-      const target = e.key === "Home" ? usable[0] : usable[usable.length - 1]
+      const reachable = items().filter(usable)
+      const target = e.key === "Home" ? reachable[0] : reachable[reachable.length - 1]
       if (target) { target.focus() }
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault()
       const all = items()
       const step = e.key === "ArrowDown" ? 1 : all.length - 1
-      let at = all.indexOf(el.getRootNode().activeElement)
+      let at = all.indexOf(active)
       for (let n = 0; n < all.length; n++) {
         at = (at + step + all.length) % all.length
-        if (all[at].getAttribute("aria-disabled") !== "true") { all[at].focus(); break }
+        if (usable(all[at])) { all[at].focus(); break }
       }
     } else if (e.key === "Enter" || e.key === " ") {
+      if (active && active.tagName === "A" && e.key === "Enter") { close(false); return }
       e.preventDefault()
-      pick(el.getRootNode().activeElement)
+      if (active && active.tagName === "A") { active.click(); return }
+      pick(active)
     } else if (e.key === "Escape" || e.key === "Tab") {
       close(e.key === "Escape")
     }
@@ -255,7 +358,7 @@ export function render({ model, el }) {
   model.on("remove", () => document.removeEventListener("pointerdown", outside))
 
   update()
-  model.on(["options", "value", "label"], update)
+  model.on(["options", "value", "label", "actions", "variant"], update)
 
   try {
     const stored = model.storage_key && window.localStorage.getItem(model.storage_key)
@@ -279,13 +382,15 @@ _MENU_CSS = """
   font: 400 0.8125rem/1.5 var(--mui-font-family, Roboto, sans-serif);
 }
 .pa-model-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pa-model-caret { flex: none; }
 .pa-model-fixed {
   display: inline-block; height: 26px; box-sizing: border-box; max-width: 220px; padding: 2px 2px 2px 0;
   cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top;
   color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6));
   font: 400 0.8125rem/22px var(--mui-font-family, Roboto, sans-serif);
 }
-.pa-model-fixed[hidden], .pa-model-button[hidden], .pa-model-tip[hidden] { display: none; }
+.pa-model-fixed[hidden], .pa-model-button[hidden], .pa-model-tip[hidden], .pa-model-popup[hidden],
+.pa-model-divider[hidden], .pa-model-actions[hidden] { display: none !important; }
 /* Drawn inside the label, since the composer clips anything around it. */
 .pa-model-fixed:focus-visible {
   outline: none; border-radius: 2px; box-shadow: inset 0 -2px 0 currentColor;
@@ -294,7 +399,7 @@ _MENU_CSS = """
 .pa-model-unavailable { color: var(--mui-palette-text-disabled, rgba(0, 0, 0, 0.38)); }
 .pa-model-state {
   display: inline-flex; align-items: center; gap: 2px; margin-left: 2px; vertical-align: top;
-  color: var(--mui-palette-warning-main, #ed6c02);
+  color: var(--pa-model-warning);
 }
 .pa-model-state svg { align-self: center; }
 .pa-model-tip {
@@ -306,7 +411,33 @@ _MENU_CSS = """
 .pa-model-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .pa-model-button:hover { color: var(--mui-palette-text-primary, rgba(0, 0, 0, 0.87)); }
 .pa-model-button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
-.pa-model-list {
+
+/* The pill: an outlined chip, as tall as a small pmui Chip plus its border. */
+.pa-model-button.pa-pill, .pa-model-fixed.pa-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 240px;
+  padding: 0 6px 0 10px; border: 1px solid var(--mui-palette-divider, rgba(0, 0, 0, 0.12)); border-radius: 14px;
+  color: var(--mui-palette-text-primary, rgba(0, 0, 0, 0.87)); line-height: 1;
+}
+.pa-model-fixed.pa-pill { padding-right: 10px; }
+.pa-model-button.pa-pill .pa-model-caret { margin-left: -2px; color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
+.pa-model-button.pa-pill .pa-model-lead, .pa-model-fixed.pa-pill .pa-model-icon { color: var(--mui-palette-primary-main, #0072b5); }
+.pa-model-button.pa-pill:hover { background: var(--mui-palette-action-hover, rgba(0, 0, 0, 0.04)); }
+.pa-model-button.pa-pill[aria-expanded="true"] {
+  border-color: var(--mui-palette-primary-main, #0072b5);
+  background: rgba(var(--mui-palette-primary-mainChannel, 0 114 181) / var(--mui-palette-action-selectedOpacity, 0.08));
+}
+.pa-model-button.pa-pill:focus-visible { outline: 2px solid var(--mui-palette-primary-main, #0072b5); outline-offset: 1px; }
+.pa-model-fixed.pa-pill:focus-visible { box-shadow: none; outline: 2px solid var(--mui-palette-primary-main, #0072b5); outline-offset: -2px; }
+.pa-model-fixed.pa-pill.pa-model-unavailable .pa-model-icon { color: inherit; }
+.pa-model-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.pa-model-icon img { display: block; object-fit: contain; }
+.pa-model-ligature {
+  font-family: "Material Icons Outlined", "Material Icons"; font-weight: normal; font-style: normal; line-height: 1;
+  letter-spacing: normal; text-transform: none; white-space: nowrap; direction: ltr; -webkit-font-smoothing: antialiased;
+  font-feature-settings: "liga";
+}
+
+.pa-model-popup {
   position: fixed; z-index: 1500; min-width: 210px; max-width: 320px; max-height: 50vh; overflow-y: auto;
   padding: 4px 0; box-sizing: border-box; border-radius: var(--mui-shape-borderRadius, 6px);
   border: 1px solid var(--mui-palette-divider, rgba(0, 0, 0, 0.12));
@@ -315,28 +446,61 @@ _MENU_CSS = """
   background-image: var(--mui-overlays-8, none);
   font: 400 0.875rem/1.43 var(--mui-font-family, Roboto, sans-serif);
 }
-.pa-model-list[hidden] { display: none; }
-.pa-model-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 14px; cursor: pointer; outline: none; }
+.pa-model-popup.pa-pill { min-width: 280px; max-width: 360px; padding: 6px 0; }
+.pa-model-option, .pa-model-action {
+  display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 6px 14px; box-sizing: border-box;
+  cursor: pointer; outline: none;
+}
+.pa-model-action {
+  width: 100%; border: 0; background: none; text-align: left; text-decoration: none; color: inherit; font: inherit;
+}
 .pa-model-text { display: flex; flex-direction: column; min-width: 0; }
-.pa-model-check { flex: none; color: var(--mui-palette-primary-main, #0072b5); }
-.pa-model-option:hover, .pa-model-option:focus { background: var(--mui-palette-action-hover, rgba(0, 0, 0, 0.04)); }
-.pa-model-option[aria-selected="true"] { background: var(--mui-palette-action-selected, rgba(0, 0, 0, 0.08)); }
+.pa-model-text > span { overflow-wrap: anywhere; }
+.pa-model-lead {
+  display: inline-flex; align-items: center; justify-content: center; flex: none; min-width: 18px;
+  color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6));
+}
+.pa-model-option[aria-selected="true"] .pa-model-lead { color: var(--mui-palette-primary-main, #0072b5); }
+.pa-model-option:hover, .pa-model-option:focus, .pa-model-action:hover, .pa-model-action:focus {
+  background: var(--mui-palette-action-hover, rgba(0, 0, 0, 0.04));
+}
+.pa-model-option[aria-selected="true"] {
+  background: rgba(var(--mui-palette-primary-mainChannel, 0 114 181) / var(--mui-palette-action-selectedOpacity, 0.08));
+}
+.pa-model-option[aria-selected="true"]:focus {
+  background: rgba(
+    var(--mui-palette-primary-mainChannel, 0 114 181)
+    / calc(var(--mui-palette-action-selectedOpacity, 0.08) + var(--mui-palette-action-focusOpacity, 0.12))
+  );
+}
+.pa-model-option:focus-visible, .pa-model-action:focus-visible { box-shadow: inset 2px 0 0 var(--mui-palette-primary-main, #0072b5); }
 .pa-model-option[aria-disabled="true"] { cursor: default; }
-.pa-model-option[aria-disabled="true"] .pa-model-primary { opacity: 0.5; }
-.pa-model-secondary { font-size: 0.75rem; color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
+.pa-model-option[aria-disabled="true"] .pa-model-primary { color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
+.pa-model-secondary { font-size: 0.75rem; line-height: 1.33; color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
+/* The theme's warning colour, darkened in light mode and lightened in dark mode for contrast at this size. */
+:host { --pa-model-warning: color-mix(in srgb, var(--mui-palette-warning-main, #ed6c02) 68%, var(--mui-palette-text-primary, #000)); }
+.pa-model-reason { font-size: 0.75rem; line-height: 1.33; color: var(--pa-model-warning); }
+.pa-model-divider { margin: 6px 0; border-top: 1px solid var(--mui-palette-divider, rgba(0, 0, 0, 0.12)); }
 """
 
 
 class ModelMenu(JSComponent):
     """
-    The picker's button and list of models, or with a single model just
-    its name. A native button and listbox,
-    so it has an accessible name and lists each model's description, or
-    why it cannot be used, under its label. It also keeps the pick in the
-    browser's localStorage under ``storage_key``.
+    The picker's button and list of models, or with a single model and no
+    actions just its name. A native button and listbox, so it has an
+    accessible name and lists each model's id, tag and description, or
+    why it cannot be used, under its label, followed by the host's
+    actions. It also keeps the pick in the browser's localStorage under
+    ``storage_key``.
     """
 
-    options = param.List(default=[], doc="Dicts with an ``id``, a ``label``, an optional ``description`` and ``reason``.")
+    options = param.List(default=[], doc="""
+        Dicts with an ``id``, a ``label`` and optionally a ``detail`` (the id
+        shown under the label), ``tag``, ``icon``, ``description`` and ``reason``.""")
+
+    actions = param.List(default=[], doc="Dicts with a ``label`` and optionally an ``icon``, ``href`` and ``target``.")
+
+    variant = param.Selector(default="pill", objects=["pill", "compact"])
 
     value = param.String(default=None, allow_None=True)
 
@@ -353,19 +517,21 @@ class ModelMenu(JSComponent):
 
 class ModelPicker(Viewer):
     """
-    A small menu of the models the agent may run with, for a chat's composer.
+    A menu of the models the agent may run with, for a chat's composer.
 
     The picked model is set as the runner's ``model``, which an
     ``AgentRunner`` reads when a request starts, so a change applies from
     the next request and never to one that is running. Models the runner's
     ``unavailable_reason`` finds unusable, e.g. because the provider's API key is
     missing, are listed disabled with the reason under their label, and a
-    model's ``description`` is shown under its label too.
-    With a single model there is nothing to pick, so the picker shows that
-    model's name as plain text, marked when it cannot be used. The text
-    takes the keyboard focus and shows the model's id and description, or
-    why it is unavailable, as a tooltip that screen readers announce. With
-    no models the picker is hidden.
+    model's id (when its label differs), ``tag`` and ``description`` are
+    shown under its label too. ``actions`` follow the models below a
+    divider, e.g. a link to where models are set up.
+    With a single model and no actions there is nothing to pick, so the
+    picker shows that model's name as plain text, marked when it cannot be
+    used. The text takes the keyboard focus and shows the model's id and
+    description, or why it is unavailable, as a tooltip that screen
+    readers announce. With no models the picker is hidden.
     """
 
     models = param.List(default=[], doc="""
@@ -389,12 +555,26 @@ class ModelPicker(Viewer):
 
     label = param.String(default="Model", doc="The accessible name of the picker.")
 
+    actions = param.List(default=[], doc="""
+        Entries below the models, each a dict with a ``label`` and
+        optionally an ``icon`` (as for ``ModelChoice.icon``), an ``href``
+        (and its ``target``) to follow, or an ``on_click`` callable,
+        called without arguments.""")
+
+    variant = param.Selector(default="pill", objects=["pill", "compact"], doc="""
+        ``"pill"`` shows the picked model as an outlined pill with its icon,
+        sized to sit beside Chips; ``"compact"`` as plain text.""")
+
     def __init__(self, **params):
         super().__init__(**params)
-        self._menu = ModelMenu(label=self.label, storage_key=self.remember or "", margin=0)
+        self._menu = ModelMenu(
+            label=self.label, storage_key=self.remember or "", variant=self.variant, margin=0,
+        )
         self._menu.param.watch(self._on_select, "value")
         self._menu.param.watch(self._on_stored, "stored")
+        self._menu.on_msg(self._on_msg)
         self._sync_models()
+        self._sync_actions()
 
     def __panel__(self):
         return self._menu
@@ -428,8 +608,11 @@ class ModelPicker(Viewer):
             # Models sharing a label are told apart by their ids.
             label = f"{c.name} ({c.id})" if names.count(c.name) > 1 and c.name != c.id else c.name
             option = {"id": c.id, "label": label}
-            if c.description:
-                option["description"] = c.description
+            if c.id not in label:
+                option["detail"] = c.id
+            for key in ("tag", "icon", "description"):
+                if value := getattr(c, key):
+                    option[key] = value
             if c.id in reasons:
                 option["reason"] = f"Unavailable: {reasons[c.id]}"
             options.append(option)
@@ -465,9 +648,27 @@ class ModelPicker(Viewer):
         if event.new in self._usable:
             self.value = event.new
 
-    @param.depends("remember", "label", watch=True)
+    @param.depends("remember", "label", "variant", watch=True)
     def _sync_menu(self):
-        self._menu.param.update(storage_key=self.remember or "", label=self.label)
+        self._menu.param.update(storage_key=self.remember or "", label=self.label, variant=self.variant)
+
+    @param.depends("actions", watch=True)
+    def _sync_actions(self):
+        actions = []
+        for action in self.actions:
+            if not action.get("label"):
+                raise ValueError("A model picker action needs a label.")
+            actions.append({k: action[k] for k in ("label", "icon", "href", "target") if action.get(k)})
+        self._menu.actions = actions
+
+    def _on_msg(self, event: Any):
+        msg = event.data
+        index = msg.get("action") if isinstance(msg, dict) else None
+        if not isinstance(index, int) or not 0 <= index < len(self.actions):
+            return
+        on_click: Callable[[], Any] | None = self.actions[index].get("on_click")
+        if callable(on_click):
+            on_click()
 
 
 __all__ = ["ModelChoice", "ModelPicker"]
