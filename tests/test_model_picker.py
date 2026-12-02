@@ -228,6 +228,35 @@ def test_actions_are_listed_and_clicked_by_index():
         ModelPicker(models=["a"], actions=[{"href": "/admin"}])
 
 
+def test_an_invalid_actions_update_keeps_the_menu_and_callbacks_in_step():
+    clicked = []
+    picker = ModelPicker(models=["a", "b"], actions=[{"label": "A", "on_click": lambda: clicked.append("a")}])
+    with pytest.raises(ValueError):
+        picker.actions = [{"label": "B", "on_click": lambda: clicked.append("b")}, {"href": "/x"}]
+    assert picker._menu.actions == [{"label": "A"}]
+    picker._on_msg(SimpleNamespace(data={"action": 0}))
+    assert clicked == ["a"]
+    with pytest.raises(TypeError):
+        ModelPicker(models=["a"], actions=["Manage"])
+
+
+@pytest.mark.parametrize("href", ["javascript:alert(1)", " JavaScript:alert(1)", "data:text/html,<script>", "vbscript:x"])
+def test_an_action_link_that_could_run_script_is_dropped(href):
+    picker = ModelPicker(models=["a", "b"], actions=[{"label": "Bad", "href": href}])
+    assert picker._menu.actions == [{"label": "Bad"}]
+
+
+@pytest.mark.parametrize("href", ["/admin/ai", "admin/ai", "./x", "#models", "?tab=ai", "https://x.org/a:b", "mailto:a@b.org"])
+def test_relative_and_web_action_links_are_kept(href):
+    picker = ModelPicker(models=["a", "b"], actions=[{"label": "Ok", "href": href}])
+    assert picker._menu.actions == [{"label": "Ok", "href": href}]
+
+
+def test_the_id_is_shown_whenever_it_differs_from_the_label():
+    picker = ModelPicker(models=[ModelChoice("4o", label="GPT-4o"), ModelChoice("x"), ModelChoice("y", label="y")])
+    assert [o.get("detail") for o in picker._menu.options] == ["4o", None, None]
+
+
 def test_the_chat_passes_model_actions_to_its_picker():
     runner = make_runner(Agent(answering("a")))
     action = {"label": "Manage models", "href": "/admin/ai"}

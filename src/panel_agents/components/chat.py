@@ -235,7 +235,7 @@ class AgentChat(Viewer):
         A localStorage key under which the browser remembers the picked
         model for the next session, see ``ModelPicker.remember``.""")
 
-    model_actions = param.List(default=[], doc="""
+    model_actions = param.List(default=[], item_type=dict, doc="""
         Entries below the models in the model menu, e.g. a link to where
         models are set up, see ``ModelPicker.actions``.""")
 

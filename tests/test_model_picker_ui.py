@@ -367,3 +367,41 @@ def test_the_compact_form_stays_available(page):
     expect(button).to_be_visible()
     expect(button).not_to_have_class(re.compile(r"\bpa-pill\b"))
     expect(button.locator(".pa-model-lead svg")).to_have_count(0)
+
+
+def test_icons_and_links_from_the_host_cannot_run_script(page):
+    evil = (
+        '<svg xmlns="http://www.w3.org/2000/svg" onload="window.pwned = 1" viewBox="0 0 24 24">'
+        '<script>window.pwned = 2</script><foreignObject><img src="x" onerror="window.pwned = 3"/></foreignObject>'
+        '<path d="M0 0h24v24H0z" onclick="window.pwned = 4"/></svg>'
+    )
+    models = [
+        ModelChoice("alpha-model", label="Alpha", icon=evil, model=MODELS["alpha-model"]),
+        ModelChoice("beta-model", label="Beta", model=MODELS["beta-model"]),
+    ]
+    actions = [{"label": "Bad", "icon": evil, "href": "javascript:window.pwned = 5"}, {"label": "Docs", "href": "#docs"}]
+    serve_component(page, picker_drawer(models, actions))
+    button = page.get_by_role("button", name="Model: Alpha")
+    expect(button.locator(".pa-model-lead svg path")).to_have_count(1)
+    assert button.locator(".pa-model-lead svg").evaluate(
+        "svg => [svg, ...svg.querySelectorAll('*')].some(n => [...n.attributes].some(a => a.name.startsWith('on')))"
+        " || svg.querySelector('script, foreignObject') !== null"
+    ) is False
+    button.click()
+    group = page.get_by_role("group", name="Model actions")
+    bad = group.get_by_role("button", name="Bad")
+    expect(bad).to_be_visible()
+    bad.click()
+    expect(page.get_by_role("listbox", name="Model")).to_be_hidden()
+    assert page.evaluate("window.pwned") is None
+
+
+def test_clicking_a_link_action_closes_the_menu(page):
+    alpha = ModelChoice("alpha-model", label="Alpha", model=MODELS["alpha-model"])
+    serve_component(page, picker_drawer([alpha], [{"label": "Docs", "href": "#docs"}]))
+    page.get_by_role("button", name="Model: Alpha").click()
+    listbox = page.get_by_role("listbox", name="Model")
+    expect(listbox).to_be_visible()
+    page.get_by_role("group", name="Model actions").get_by_role("link", name="Docs").click()
+    expect(listbox).to_be_hidden()
+    wait_until(lambda: page.evaluate("location.hash") == "#docs", page)

@@ -25,7 +25,10 @@ class ModelChoice:
     the choice. ``description`` is a short hint, e.g. about cost or speed.
     ``tag`` is a short note shown beside the id, e.g. ``"project
     default"``, and ``icon`` the model's or provider's icon: SVG markup,
-    an image URL or a Material icon name.
+    an image URL or a Material icon name. SVG markup is stripped of
+    scripts, event handlers and foreign content before it is shown. A
+    Material icon name needs the Material Icons font, which
+    panel-material-ui loads once one of its components is on the page.
     """
 
     id: str
@@ -56,6 +59,14 @@ class ModelChoice:
         raise TypeError(f"A model choice is a model id, a dict or a ModelChoice, not {type(spec).__name__}.")
 
 
+def _safe_href(href: str) -> bool:
+    """Whether a link is relative or an http(s) or mailto URL, so following it never runs script."""
+    scheme, sep, _ = href.strip().partition(":")
+    if not sep or any(c in scheme for c in "/?#"):
+        return True
+    return scheme.lower() in ("http", "https", "mailto")
+
+
 _MENU_ESM = """
 const CARET = '<svg class="pa-model-caret" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">'
   + '<path fill="currentColor" d="M7 10l5 5 5-5z"/></svg>'
@@ -74,6 +85,34 @@ const MODEL = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true
   + '<path fill="currentColor" d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9'
   + ' 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>'
 
+const SVG_NS = "http://www.w3.org/2000/svg"
+const UNSAFE_SVG = ["script", "foreignObject", "iframe", "use", "a", "animate", "set", "animateTransform", "animateMotion"]
+
+// Host-supplied markup must never run script, so only inert SVG elements and attributes are kept.
+const safeSvg = (markup) => {
+  const doc = new DOMParser().parseFromString(markup, "image/svg+xml")
+  const root = doc.documentElement
+  if (!root || root.namespaceURI !== SVG_NS || root.localName !== "svg") { return null }
+  for (const node of [root, ...root.querySelectorAll("*")]) {
+    if (node !== root && !root.contains(node)) { continue }
+    if (node.namespaceURI !== SVG_NS || UNSAFE_SVG.includes(node.localName)) {
+      node.remove()
+      continue
+    }
+    for (const attr of [...node.attributes]) {
+      const name = attr.name.toLowerCase()
+      const value = attr.value.replace(/\\s/g, "").toLowerCase()
+      if (name.startsWith("on") || ((name === "href" || name.endsWith(":href")) && !value.startsWith("#"))
+          || value.includes("javascript:")) {
+        node.removeAttribute(attr.name)
+      }
+    }
+  }
+  return document.importNode(root, true)
+}
+
+const SAFE_HREF = /^(https?:|mailto:|[/.?#]|[^:/?#]*([/?#]|$))/i
+
 // An icon is SVG markup, an image URL or the name of a Material icon.
 const icon = (spec, fallback, size = 16) => {
   const box = document.createElement("span")
@@ -82,7 +121,8 @@ const icon = (spec, fallback, size = 16) => {
   if (!spec) {
     if (fallback) { box.insertAdjacentHTML("beforeend", fallback) }
   } else if (spec.trim().startsWith("<svg")) {
-    box.insertAdjacentHTML("beforeend", spec)
+    const svg = safeSvg(spec.trim())
+    if (svg) { box.append(svg) }
   } else if (["data:", "http:", "https:", "/", "."].some(p => spec.startsWith(p))) {
     const img = document.createElement("img")
     img.src = spec
@@ -251,10 +291,11 @@ export function render({ model, el }) {
       return item
     }))
     actions.replaceChildren(...model.actions.map((a, index) => {
-      const item = document.createElement(a.href ? "a" : "button")
+      const link = a.href && SAFE_HREF.test(a.href.trim())
+      const item = document.createElement(link ? "a" : "button")
       item.className = "pa-model-action"
       item.tabIndex = -1
-      if (a.href) {
+      if (link) {
         item.href = a.href
         if (a.target) { item.target = a.target }
       } else {
@@ -555,11 +596,12 @@ class ModelPicker(Viewer):
 
     label = param.String(default="Model", doc="The accessible name of the picker.")
 
-    actions = param.List(default=[], doc="""
+    actions = param.List(default=[], item_type=dict, doc="""
         Entries below the models, each a dict with a ``label`` and
         optionally an ``icon`` (as for ``ModelChoice.icon``), an ``href``
         (and its ``target``) to follow, or an ``on_click`` callable,
-        called without arguments.""")
+        called without arguments. An ``href`` is followed only when it is
+        relative or an ``http(s):`` or ``mailto:`` URL.""")
 
     variant = param.Selector(default="pill", objects=["pill", "compact"], doc="""
         ``"pill"`` shows the picked model as an outlined pill with its icon,
@@ -608,7 +650,7 @@ class ModelPicker(Viewer):
             # Models sharing a label are told apart by their ids.
             label = f"{c.name} ({c.id})" if names.count(c.name) > 1 and c.name != c.id else c.name
             option = {"id": c.id, "label": label}
-            if c.id not in label:
+            if label != c.id and not label.endswith(f"({c.id})"):
                 option["detail"] = c.id
             for key in ("tag", "icon", "description"):
                 if value := getattr(c, key):
@@ -654,19 +696,24 @@ class ModelPicker(Viewer):
 
     @param.depends("actions", watch=True)
     def _sync_actions(self):
+        if any(not action.get("label") for action in self.actions):
+            raise ValueError("A model picker action needs a label.")
         actions = []
         for action in self.actions:
-            if not action.get("label"):
-                raise ValueError("A model picker action needs a label.")
-            actions.append({k: action[k] for k in ("label", "icon", "href", "target") if action.get(k)})
+            entry = {k: action[k] for k in ("label", "icon", "target") if action.get(k)}
+            if (href := action.get("href")) and _safe_href(href):
+                entry["href"] = href
+            actions.append(entry)
+        # Set together, so a click always finds the callback of the entry the menu showed.
+        self._callbacks = [action.get("on_click") for action in self.actions]
         self._menu.actions = actions
 
     def _on_msg(self, event: Any):
         msg = event.data
         index = msg.get("action") if isinstance(msg, dict) else None
-        if not isinstance(index, int) or not 0 <= index < len(self.actions):
+        if not isinstance(index, int) or not 0 <= index < len(self._callbacks):
             return
-        on_click: Callable[[], Any] | None = self.actions[index].get("on_click")
+        on_click: Callable[[], Any] | None = self._callbacks[index]
         if callable(on_click):
             on_click()
 
