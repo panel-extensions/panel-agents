@@ -235,6 +235,10 @@ class AgentChat(Viewer):
         A localStorage key under which the browser remembers the picked
         model for the next session, see ``ModelPicker.remember``.""")
 
+    model_actions = param.List(default=[], item_type=dict, doc="""
+        Entries below the models in the model menu, e.g. a link to where
+        models are set up, see ``ModelPicker.actions``.""")
+
     mentions = param.List(default=[], item_type=Mention, doc="""
         What the next message is about, e.g. an item a person handed over
         from elsewhere in the app, shown as chips in the input that they
@@ -272,6 +276,7 @@ class AgentChat(Viewer):
             self._feed._widget.on_action("stop", self._on_stop)
             self._model_picker = ModelPicker(
                 models=self.models, value=self.model_id, runner=self.runner, remember=self.remember_model,
+                actions=self.model_actions,
             )
             # Keep the footer row grounded near the bottom border (6px clearance)
             # while the textarea's 12px bottom padding separates input text from it.
@@ -284,7 +289,7 @@ class AgentChat(Viewer):
             self._mention_chips = MentionChips(margin=(0, 0, 6, 0), styles={"flex": "0 1 auto", "min-width": "0"}, css_classes=["agent-chat-mention"])
             self._mention_chips.on_msg(self._on_mention_msg)
             self._sync_footer()
-            self.param.watch(self._sync_model_picker, ["models", "model_id", "remember_model"])
+            self.param.watch(self._sync_model_picker, ["models", "model_id", "remember_model", "model_actions"])
             self.param.watch(lambda e: self._sync_footer(), "mentions")
         # Timeline items in order; only the ones shown get a view and a message.
         self._rendered: list[Any] = []
@@ -348,7 +353,7 @@ class AgentChat(Viewer):
         picker = self._model_picker
         if picker is None:
             return
-        names = {"models": "models", "model_id": "value", "remember_model": "remember"}
+        names = {"models": "models", "model_id": "value", "remember_model": "remember", "model_actions": "actions"}
         picker.param.update({
             names[e.name]: e.new for e in events if getattr(picker, names[e.name]) is not e.new
         })
