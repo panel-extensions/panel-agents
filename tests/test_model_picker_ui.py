@@ -405,3 +405,46 @@ def test_clicking_a_link_action_closes_the_menu(page):
     page.get_by_role("group", name="Model actions").get_by_role("link", name="Docs").click()
     expect(listbox).to_be_hidden()
     wait_until(lambda: page.evaluate("location.hash") == "#docs", page)
+
+
+@pytest.mark.parametrize("theme", ["default", "dark"])
+def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(page, theme, monkeypatch):
+    import panel as pn
+    import panel_material_ui as pmui
+    monkeypatch.setattr(pn.config, "theme", theme)
+    runner = AgentRunner(Agent(MODELS["alpha-model"]))
+    picker = ModelPicker(runner=runner, models=[
+        ModelChoice("alpha-model", label="Alpha", model=MODELS["alpha-model"]),
+        ModelChoice("beta-model", label="Beta", model=MODELS["beta-model"]),
+        ModelChoice("bogus:model", label="Bogus"),
+    ])
+    teal = "rgb(14, 124, 134)"
+    layout = pmui.Row(
+        pn.Spacer(width=400), picker,
+        theme_config={"palette": {"primary": {"main": "#0E7C86"}}},
+    )
+    serve_component(page, layout)
+    button = page.get_by_role("button", name="Model: Alpha")
+    style = button.evaluate("(el) => { const s = getComputedStyle(el); return [s.color, s.backgroundColor, s.borderTopWidth, s.fontSize]; }")
+    assert style[0] == teal
+    assert style[1].startswith("rgba(14, 124, 134, 0.")
+    assert style[2] == "0px"
+    assert style[3] == "13px"
+    assert button.locator(".pa-model-lead svg").evaluate("(svg) => getComputedStyle(svg).color") == teal
+
+    button.click()
+    listbox = page.get_by_role("listbox", name="Model")
+    expect(listbox).to_be_visible()
+    pill, menu = button.bounding_box(), page.locator(".pa-model-popup").bounding_box()
+    assert 0 <= menu["y"] - (pill["y"] + pill["height"]) <= 8
+    assert abs((menu["x"] + menu["width"]) - (pill["x"] + pill["width"])) <= 1
+    assert 300 <= menu["width"] <= 360
+    alpha = listbox.get_by_role("option", name=re.compile("^Alpha"))
+    assert alpha.evaluate("(el) => getComputedStyle(el).backgroundColor").startswith("rgba(14, 124, 134, 0.")
+    assert alpha.locator(".pa-model-lead").evaluate("(el) => getComputedStyle(el).color") == teal
+    sizes = alpha.evaluate("(el) => [...el.querySelectorAll('.pa-model-text > span')].map(s => getComputedStyle(s).fontSize)")
+    assert sizes == ["14px", "12px"]
+    bogus = listbox.get_by_role("option", name=re.compile("^Bogus"))
+    expect(bogus.locator(".pa-model-secondary")).to_have_count(0)
+    reason = bogus.locator(".pa-model-reason")
+    assert reason.evaluate("(el) => getComputedStyle(el).whiteSpace") == "nowrap"
