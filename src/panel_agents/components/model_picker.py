@@ -74,16 +74,21 @@ const CARET = '<svg class="pa-model-caret" viewBox="0 0 24 24" width="18" height
 const WARNING = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">'
   + '<path fill="currentColor" d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>'
 
-const CHECK = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">'
+const CHECK = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">'
   + '<path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>'
 
-const BLOCKED = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">'
+const BLOCKED = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">'
   + '<path fill="currentColor" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM4 12c0-4.42 3.58-8 8-8 1.85 0 3.55.63 4.9 1.69L5.69'
   + ' 16.9A7.902 7.902 0 0 1 4 12zm8 8c-1.85 0-3.55-.63-4.9-1.69L18.31 7.1A7.902 7.902 0 0 1 20 12c0 4.42-3.58 8-8 8z"/></svg>'
 
 const MODEL = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">'
-  + '<path fill="currentColor" d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9'
-  + ' 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>'
+  + '<path fill="currentColor" d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zm6.93 6h-2.95'
+  + 'a15.65 15.65 0 0 0-1.38-3.56A8.03 8.03 0 0 1 18.92 8zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96z'
+  + 'M4.26 14C4.1 13.36 4 12.69 4 12s.1-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2s.06 1.34.14 2H4.26zm.82 2h2.95c.32 1.25.78 2.45 1.38'
+  + ' 3.56A7.99 7.99 0 0 1 5.08 16zm2.95-8H5.08a7.99 7.99 0 0 1 4.33-3.56A15.65 15.65 0 0 0 8.03 8zM12 19.96c-.83-1.2-1.48-2.53-1.91'
+  + '-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zM14.34 14H9.66c-.09-.66-.16-1.32-.16-2s.07-1.35.16-2h4.68c.09.65.16 1.32.16 2s-.07'
+  + ' 1.34-.16 2zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56zM16.36 14c.08-.66.14-1.32.14-2s-.06-1.34-.14'
+  + '-2h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38z"/></svg>'
 
 const SVG_NS = "http://www.w3.org/2000/svg"
 const UNSAFE_SVG = ["script", "foreignObject", "iframe", "use", "a", "animate", "set", "animateTransform", "animateMotion"]
@@ -278,12 +283,20 @@ export function render({ model, el }) {
       primary.className = "pa-model-primary"
       primary.textContent = o.label
       text.append(primary)
+      // In the pill's menu an unusable model shows only why, on one line, with the full text on hover.
+      const terse = pill && o.reason
       const meta = [o.detail, o.tag].filter(Boolean).join(" · ")
-      for (const [cls, line] of [["pa-model-secondary", meta], ["pa-model-secondary", o.reason ? null : o.description], ["pa-model-reason", o.reason]]) {
+      const lines = [
+        ["pa-model-secondary", terse ? null : meta],
+        ["pa-model-secondary", o.reason ? null : o.description],
+        ["pa-model-reason", o.reason],
+      ]
+      for (const [cls, line] of lines) {
         if (!line) { continue }
         const span = document.createElement("span")
         span.className = cls
         span.textContent = line
+        if (terse) { span.title = [meta, line].filter(Boolean).join(" · ") }
         text.append(span)
       }
       item.append(lead, text)
@@ -453,23 +466,30 @@ _MENU_CSS = """
 .pa-model-button:hover { color: var(--mui-palette-text-primary, rgba(0, 0, 0, 0.87)); }
 .pa-model-button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
 
-/* The pill: an outlined chip, as tall as a small pmui Chip plus its border. */
+/* The pill: a tonal chip in the theme's primary colour, as tall as a small pmui Chip. Its text is
+   the primary pulled towards the text colour, so a dark primary stays readable in dark mode. */
+:host {
+  --pa-model-primary: color-mix(in srgb, var(--mui-palette-primary-main, #0072b5) 65%, var(--mui-palette-text-primary, #000));
+  --pa-model-primary-rgb: var(--mui-palette-primary-mainChannel, 0 114 181);
+  --pa-model-tone: var(--mui-palette-action-selectedOpacity, 0.08);
+}
 .pa-model-button.pa-pill, .pa-model-fixed.pa-pill {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 240px;
-  padding: 0 6px 0 10px; border: 1px solid var(--mui-palette-divider, rgba(0, 0, 0, 0.12)); border-radius: 14px;
-  color: var(--mui-palette-text-primary, rgba(0, 0, 0, 0.87)); line-height: 1;
+  padding: 0 4px 0 10px; border: 0; border-radius: 14px;
+  background: rgba(var(--pa-model-primary-rgb) / var(--pa-model-tone));
+  color: var(--pa-model-primary); font: 400 0.8125rem/1 var(--mui-font-family, Roboto, sans-serif);
 }
 .pa-model-fixed.pa-pill { padding-right: 10px; }
-.pa-model-button.pa-pill .pa-model-caret { margin-left: -2px; color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
-.pa-model-button.pa-pill .pa-model-lead, .pa-model-fixed.pa-pill .pa-model-icon { color: var(--mui-palette-primary-main, #0072b5); }
-.pa-model-button.pa-pill:hover { background: var(--mui-palette-action-hover, rgba(0, 0, 0, 0.04)); }
-.pa-model-button.pa-pill[aria-expanded="true"] {
-  border-color: var(--mui-palette-primary-main, #0072b5);
-  background: rgba(var(--mui-palette-primary-mainChannel, 0 114 181) / var(--mui-palette-action-selectedOpacity, 0.08));
+.pa-model-button.pa-pill .pa-model-caret { margin-left: -2px; }
+.pa-model-button.pa-pill .pa-model-lead { min-width: 0; color: inherit; }
+.pa-model-button.pa-pill:hover, .pa-model-button.pa-pill[aria-expanded="true"] {
+  background: rgba(var(--pa-model-primary-rgb) / calc(var(--pa-model-tone) + var(--mui-palette-action-hoverOpacity, 0.04)));
 }
-.pa-model-button.pa-pill:focus-visible { outline: 2px solid var(--mui-palette-primary-main, #0072b5); outline-offset: 1px; }
-.pa-model-fixed.pa-pill:focus-visible { box-shadow: none; outline: 2px solid var(--mui-palette-primary-main, #0072b5); outline-offset: -2px; }
-.pa-model-fixed.pa-pill.pa-model-unavailable .pa-model-icon { color: inherit; }
+.pa-model-button.pa-pill:focus-visible { outline: 2px solid var(--pa-model-primary); outline-offset: 1px; }
+.pa-model-fixed.pa-pill:focus-visible { box-shadow: none; outline: 2px solid var(--pa-model-primary); outline-offset: 1px; }
+.pa-model-fixed.pa-pill.pa-model-unavailable {
+  background: var(--mui-palette-action-hover, rgba(0, 0, 0, 0.04)); color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6));
+}
 .pa-model-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .pa-model-icon img { display: block; object-fit: contain; }
 .pa-model-ligature {
@@ -487,7 +507,7 @@ _MENU_CSS = """
   background-image: var(--mui-overlays-8, none);
   font: 400 0.875rem/1.43 var(--mui-font-family, Roboto, sans-serif);
 }
-.pa-model-popup.pa-pill { min-width: 280px; max-width: 360px; padding: 6px 0; }
+.pa-model-popup.pa-pill { width: max-content; min-width: 320px; max-width: min(360px, calc(100vw - 16px)); padding: 6px 0; }
 .pa-model-option, .pa-model-action {
   display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 6px 14px; box-sizing: border-box;
   cursor: pointer; outline: none;
@@ -495,32 +515,28 @@ _MENU_CSS = """
 .pa-model-action {
   width: 100%; border: 0; background: none; text-align: left; text-decoration: none; color: inherit; font: inherit;
 }
-.pa-model-text { display: flex; flex-direction: column; min-width: 0; }
+.pa-model-text { display: flex; flex-direction: column; min-width: 0; line-height: 20px; }
 .pa-model-text > span { overflow-wrap: anywhere; }
 .pa-model-lead {
-  display: inline-flex; align-items: center; justify-content: center; flex: none; min-width: 18px;
+  display: inline-flex; align-items: center; justify-content: center; flex: none; min-width: 20px;
   color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6));
 }
-.pa-model-option[aria-selected="true"] .pa-model-lead { color: var(--mui-palette-primary-main, #0072b5); }
+.pa-model-option[aria-selected="true"] .pa-model-lead { color: var(--pa-model-primary); }
 .pa-model-option:hover, .pa-model-option:focus, .pa-model-action:hover, .pa-model-action:focus {
   background: var(--mui-palette-action-hover, rgba(0, 0, 0, 0.04));
 }
-.pa-model-option[aria-selected="true"] {
-  background: rgba(var(--mui-palette-primary-mainChannel, 0 114 181) / var(--mui-palette-action-selectedOpacity, 0.08));
+.pa-model-option[aria-selected="true"] { background: rgba(var(--pa-model-primary-rgb) / var(--pa-model-tone)); }
+.pa-model-option[aria-selected="true"]:hover, .pa-model-option[aria-selected="true"]:focus-visible {
+  background: rgba(var(--pa-model-primary-rgb) / calc(var(--pa-model-tone) + var(--mui-palette-action-hoverOpacity, 0.04)));
 }
-.pa-model-option[aria-selected="true"]:focus {
-  background: rgba(
-    var(--mui-palette-primary-mainChannel, 0 114 181)
-    / calc(var(--mui-palette-action-selectedOpacity, 0.08) + var(--mui-palette-action-focusOpacity, 0.12))
-  );
-}
-.pa-model-option:focus-visible, .pa-model-action:focus-visible { box-shadow: inset 2px 0 0 var(--mui-palette-primary-main, #0072b5); }
+.pa-model-option:focus-visible, .pa-model-action:focus-visible { box-shadow: inset 2px 0 0 var(--pa-model-primary); }
 .pa-model-option[aria-disabled="true"] { cursor: default; }
 .pa-model-option[aria-disabled="true"] .pa-model-primary { color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
-.pa-model-secondary { font-size: 0.75rem; line-height: 1.33; color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
+.pa-model-secondary { font-size: 0.75rem; line-height: 16px; color: var(--mui-palette-text-secondary, rgba(0, 0, 0, 0.6)); }
 /* The theme's warning colour, darkened in light mode and lightened in dark mode for contrast at this size. */
 :host { --pa-model-warning: color-mix(in srgb, var(--mui-palette-warning-main, #ed6c02) 68%, var(--mui-palette-text-primary, #000)); }
-.pa-model-reason { font-size: 0.75rem; line-height: 1.33; color: var(--pa-model-warning); }
+.pa-model-reason { font-size: 0.75rem; line-height: 16px; color: var(--pa-model-warning); }
+.pa-model-popup.pa-pill .pa-model-reason { overflow-wrap: normal; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pa-model-divider { margin: 6px 0; border-top: 1px solid var(--mui-palette-divider, rgba(0, 0, 0, 0.12)); }
 """
 
@@ -604,8 +620,10 @@ class ModelPicker(Viewer):
         relative or an ``http(s):`` or ``mailto:`` URL.""")
 
     variant = param.Selector(default="pill", objects=["pill", "compact"], doc="""
-        ``"pill"`` shows the picked model as an outlined pill with its icon,
-        sized to sit beside Chips; ``"compact"`` as plain text.""")
+        ``"pill"`` shows the picked model as a pill tinted with the theme's
+        primary colour, with its icon (a globe by default), sized to sit
+        beside Chips, and opens a menu under it; ``"compact"`` shows it as
+        plain text.""")
 
     def __init__(self, **params):
         super().__init__(**params)

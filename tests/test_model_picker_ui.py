@@ -271,23 +271,31 @@ def picker_drawer(models, actions=()):
     return AgentDrawer(runner, open=True, chat_params={"models": models, "model_actions": list(actions)})
 
 
+# Composites the element's translucent backgrounds, and then its colour, over the first opaque one.
 CONTRAST = """
 (el) => {
-  const rgb = (c) => {
-    const ctx = document.createElement('canvas').getContext('2d');
-    ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+  const ctx = document.createElement('canvas').getContext('2d');
+  const paint = (colors) => {
+    ctx.clearRect(0, 0, 1, 1);
+    for (const c of colors) { ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); }
     return [...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)];
   };
-  const lum = (c) => {
-    const [r, g, b] = rgb(c).map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+  const lum = (rgb) => {
+    const [r, g, b] = rgb.map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  let node = el, bg = 'rgba(0, 0, 0, 0)';
-  while (node && (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent')) {
-    bg = getComputedStyle(node).backgroundColor;
+  const layers = [];
+  let node = el;
+  while (node) {
+    const bg = getComputedStyle(node).backgroundColor;
+    if (bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+      layers.unshift(bg);
+      if (paint([bg]) && ctx.getImageData(0, 0, 1, 1).data[3] === 255) { break; }
+    }
     node = node.parentElement || node.getRootNode().host;
   }
-  const [a, b] = [lum(getComputedStyle(el).color), lum(bg)].sort((x, y) => y - x);
+  const base = ['#fff', ...layers];
+  const [a, b] = [lum(paint([...base, getComputedStyle(el).color])), lum(paint(base))].sort((x, y) => y - x);
   return (a + 0.05) / (b + 0.05);
 }
 """
@@ -405,3 +413,55 @@ def test_clicking_a_link_action_closes_the_menu(page):
     page.get_by_role("group", name="Model actions").get_by_role("link", name="Docs").click()
     expect(listbox).to_be_hidden()
     wait_until(lambda: page.evaluate("location.hash") == "#docs", page)
+
+
+@pytest.mark.parametrize("primary", [None, "#0E7C86", "#7B1FA2"], ids=["pmui", "teal", "purple"])
+@pytest.mark.parametrize("theme", ["default", "dark"])
+def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(page, theme, primary, monkeypatch):
+    import panel as pn
+    import panel_material_ui as pmui
+    monkeypatch.setattr(pn.config, "theme", theme)
+    runner = AgentRunner(Agent(MODELS["alpha-model"]))
+    picker = ModelPicker(runner=runner, models=[
+        ModelChoice("alpha-model", label="Alpha", model=MODELS["alpha-model"]),
+        ModelChoice("beta-model", label="Beta", model=MODELS["beta-model"]),
+        ModelChoice("bogus:model", label="Bogus"),
+    ])
+    config = {"palette": {"primary": {"main": primary}}} if primary else {}
+    layout = pmui.Row(pn.Spacer(width=400), picker, theme_config=config)
+    serve_component(page, layout)
+    button = page.get_by_role("button", name="Model: Alpha")
+    # The primary colour the theme gives the picker, so a hardcoded colour would not match it.
+    tint = button.evaluate(
+        "(el) => getComputedStyle(el).getPropertyValue('--mui-palette-primary-mainChannel').trim()"
+    )
+    if primary:
+        assert tint == " ".join(str(int(primary[i:i + 2], 16)) for i in (1, 3, 5))
+    style = button.evaluate("(el) => { const s = getComputedStyle(el); return [s.color, s.backgroundColor, s.borderTopWidth, s.fontSize]; }")
+    assert style[1].startswith(f"rgba({tint.replace(' ', ', ')}, 0.")
+    assert style[2] == "0px"
+    assert style[3] == "13px"
+    # The text follows the primary but must stay readable on its own tint, dark primaries in dark mode included.
+    assert button.evaluate(CONTRAST) >= 4.5
+    color = button.locator(".pa-model-lead svg").evaluate("(svg) => getComputedStyle(svg).color")
+    assert color == style[0]
+
+    button.click()
+    listbox = page.get_by_role("listbox", name="Model")
+    expect(listbox).to_be_visible()
+    pill, menu = button.bounding_box(), page.locator(".pa-model-popup").bounding_box()
+    assert 0 <= menu["y"] - (pill["y"] + pill["height"]) <= 8
+    assert abs((menu["x"] + menu["width"]) - (pill["x"] + pill["width"])) <= 1
+    assert 320 <= menu["width"] <= 360
+    alpha = listbox.get_by_role("option", name=re.compile("^Alpha"))
+    assert alpha.evaluate("(el) => getComputedStyle(el).backgroundColor").startswith(f"rgba({tint.replace(' ', ', ')}, 0.")
+    check = alpha.locator(".pa-model-lead")
+    assert check.evaluate("(el) => getComputedStyle(el).color") == color
+    assert check.evaluate(CONTRAST) >= 3
+    sizes = alpha.evaluate("(el) => [...el.querySelectorAll('.pa-model-text > span')].map(s => getComputedStyle(s).fontSize)")
+    assert sizes == ["14px", "12px"]
+    bogus = listbox.get_by_role("option", name=re.compile("^Bogus"))
+    expect(bogus.locator(".pa-model-secondary")).to_have_count(0)
+    reason = bogus.locator(".pa-model-reason")
+    expect(reason).to_have_attribute("title", "bogus:model · Unavailable: Unknown model: bogus:model")
+    assert reason.evaluate("(el) => getComputedStyle(el).whiteSpace") == "nowrap"

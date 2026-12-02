@@ -5,7 +5,7 @@
 ### Added
 
 - **Cassettes in tests:** `use_cassette(path, runner)` records a runner's model calls to a file the first time and plays them back from then on, with secrets scrubbed from the recording, a `PANEL_AGENTS_CASSETTE` environment variable to record again, a failure when playback diverges, and no recording of a missing cassette on CI.
-- **Model picker pill and menu:** `ModelPicker` shows the picked model as an outlined pill with its icon, sized to sit beside Chips (`variant="compact"` keeps the plain-text button). Its menu shows each model's id under its label, a check on the picked one and an optional `ModelChoice.tag` (e.g. "project default"), marks unavailable models with a blocked icon and the reason in the theme's warning colour, and lists host `actions` (a link or a callback, e.g. "Manage models in Admin") below a divider; `AgentChat.model_actions` passes them through. `ModelChoice.icon` sets a model's icon.
+- **Model picker pill and menu:** `ModelPicker` shows the picked model as a pill tinted with the theme's primary colour, with its icon (a globe by default), sized to sit beside Chips (`variant="compact"` keeps the plain-text button). Its menu opens under the pill, aligned to its right edge, and shows each model's id under its label, a check on the picked one and an optional `ModelChoice.tag` (e.g. "project default"), marks unavailable models with a blocked icon and the reason in the theme's warning colour, and lists host `actions` (a link or a callback, e.g. "Manage models in Admin") below a divider; `AgentChat.model_actions` passes them through. `ModelChoice.icon` sets a model's icon.
 
 ### Fixed
 
