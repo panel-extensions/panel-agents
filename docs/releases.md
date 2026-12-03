@@ -1,6 +1,8 @@
 # Release Notes
 
-## Unreleased
+## 0.1.1
+
+Recording and replaying model calls in tests, a redesigned model picker, and tool calls cut off by a run error shown as not run.
 
 ### Added
 
