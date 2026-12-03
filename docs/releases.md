@@ -1,5 +1,11 @@
 # Release Notes
 
+## 0.1.2 (unreleased)
+
+### Added
+
+- **Custom step rows:** `AgentChat(step_group=...)` builds the row a run of folded steps is shown as, in place of the default "3 steps · 2.1s" row. A subclass can override `fold_steps(items)` to choose which steps fold together, `expand_steps(row, expanded)` shows or hides the folded steps' own messages, and `step_message(object, user)` builds a row's message styled like the chat's other steps.
+
 ## 0.1.1
 
 Recording and replaying model calls in tests, a redesigned model picker, and tool calls cut off by a run error shown as not run.
