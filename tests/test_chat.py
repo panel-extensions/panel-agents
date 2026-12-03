@@ -372,6 +372,24 @@ def test_folded_calls_are_built_when_their_group_expands():
     assert not any(m.visible for m in members)
 
 
+def test_a_step_group_factory_builds_the_folded_rows():
+    from panel_agents.components.chat import _StepGroup
+
+    built = []
+
+    class Rows(_StepGroup):
+        def __init__(self, chat, user):
+            super().__init__(chat, user)
+            built.append((user, self))
+
+    state = RunState.from_events(finished_run("r1"))
+    chat = AgentChat(state, step_group=Rows)
+    ((user, group),) = built
+    assert group_rows(chat) == [group]
+    assert group.message in chat.feed.objects
+    assert group.calls == [state.tool_calls[f"r1-c{k}"] for k in (0, 1)]
+
+
 def test_view_for_builds_a_folded_call_hidden_in_place():
     state = RunState.from_events(finished_run("r1"))
     chat = AgentChat(state)

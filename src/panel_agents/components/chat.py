@@ -160,6 +160,13 @@ class AgentChat(Viewer):
         were denied, wait for approval or published an artifact are always
         shown.""")
 
+    step_group = param.Callable(default=None, allow_None=True, constant=True, doc="""
+        Builds the row a run of folded steps is shown as, called with the
+        chat and the agent's name. The row has the ``message`` it is shown
+        as, the ``calls`` folded into it and whether it is ``expanded``,
+        and ``update(calls)``, ``toggle()`` and ``release()`` methods, like
+        the default "3 steps · 2.1s" row used when this is None.""")
+
     show_model_calls = param.Boolean(default=True, doc="""
         Whether model requests are shown as steps. Like tool calls, the
         requests of a run fold into its step group once they succeed; a
@@ -685,7 +692,8 @@ class AgentChat(Viewer):
         for key, calls in wanted.items():
             group = self._groups.get(key)
             if group is None:
-                group = self._groups[key] = _StepGroup(self, self._agent_name(calls[0].run_id))
+                factory = self.step_group or _StepGroup
+                group = self._groups[key] = factory(self, self._agent_name(calls[0].run_id))
                 added.append(group)
             for call in calls:
                 group_of[id(call)] = group
