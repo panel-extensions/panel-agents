@@ -162,10 +162,14 @@ class AgentChat(Viewer):
 
     step_group = param.Callable(default=None, allow_None=True, constant=True, doc="""
         Builds the row a run of folded steps is shown as, called with the
-        chat and the agent's name. The row has the ``message`` it is shown
-        as, the ``calls`` folded into it and whether it is ``expanded``,
-        and ``update(calls)``, ``toggle()`` and ``release()`` methods, like
-        the default "3 steps · 2.1s" row used when this is None.""")
+        chat and the agent's name; None uses the default "3 steps · 2.1s"
+        row. The row has the ``message`` it is shown as (see
+        ``step_message``), the ``calls`` folded into it, and ``expanded``,
+        whether the chat shows the steps' own messages below it (a row
+        that shows the steps itself leaves it False; ``expand_steps``
+        changes it). The chat calls ``update(calls)`` whenever the folded
+        calls may have changed and ``release()`` once the row is no longer
+        shown, to stop its timers and watchers.""")
 
     show_model_calls = param.Boolean(default=True, doc="""
         Whether model requests are shown as steps. Like tool calls, the
@@ -660,12 +664,17 @@ class AgentChat(Viewer):
         message = self._messages.get(id(item))
         return message is not None and message.visible
 
-    def _fold_runs(self) -> dict[int, list[_Step]]:
-        """Runs of two or more untroubled steps of one run, keyed by their first step."""
+    def fold_steps(self, items: list[Any]) -> list[list[_Step]]:
+        """
+        The steps folded into one ``step_group`` row each, given the
+        timeline items in order. By default these are runs of two or more
+        untroubled steps of one run that no shown message interrupts;
+        override it to fold differently.
+        """
         runs: list[list[_Step]] = []
         current: list[_Step] = []
         group, models = self.group_tool_calls, self.show_model_calls
-        for item in self._rendered:
+        for item in items:
             if isinstance(item, ModelCallState) and not models:
                 continue
             if isinstance(item, _STEP_TYPES):
@@ -679,20 +688,38 @@ class AgentChat(Viewer):
                 runs.append(current)
                 current = []
         runs.append(current)
-        return {id(run[0]): run for run in runs if len(run) > 1}
+        return [run for run in runs if len(run) > 1]
+
+    def expand_steps(self, row, expanded: bool):
+        """Show or hide the own messages of the steps folded into a ``step_group`` row."""
+        row.expanded = expanded
+        built = [c for c in row.calls if id(c) in self._unbuilt] if expanded else []
+        for call in built:
+            self._build_step(call)
+        for call in row.calls:
+            if (message := self._messages.get(id(call))) is not None:
+                message.visible = expanded
+        self._place(built, None, (), ())
+        self._drop_settled()
+        self._update_usage()
+
+    def step_message(self, object: Any, user: str, **params) -> pmui.ChatMessage:
+        """A compact message from ``user`` showing ``object``, styled like the chat's step rows."""
+        return pmui.ChatMessage(object, **self._message_params(user, None, compact=True, **params))
 
     @param.depends("group_tool_calls", "show_model_calls", "show_usage", "on_show_run", watch=True)
     def _regroup(self, *_, new=(), tail_from=None):
         """Fold runs of two or more untroubled tool and model calls of one run into a step group."""
-        wanted = self._fold_runs()
+        wanted = {id(run[0]): run for run in self.fold_steps(self._rendered) if run}
         stale = [key for key in self._groups if key not in wanted]
         for key in stale:
             self._groups[key].release()
+        before = [call for group in self._groups.values() for call in group.calls]
         added, group_of = [], {}
+        factory = self.step_group or _StepGroup
         for key, calls in wanted.items():
             group = self._groups.get(key)
             if group is None:
-                factory = self.step_group or _StepGroup
                 group = self._groups[key] = factory(self, self._agent_name(calls[0].run_id))
                 added.append(group)
             for call in calls:
@@ -700,6 +727,10 @@ class AgentChat(Viewer):
         self._group_of = group_of
         for key, calls in wanted.items():
             self._groups[key].update(calls)
+        for call in before + [call for calls in wanted.values() for call in calls]:
+            message = self._messages.get(id(call))
+            if message is not None and message.visible != (shown := self._step_visible(call)):
+                message.visible = shown
         for key, item in self._built_models.items():
             if key not in group_of:
                 self._messages[key].visible = self._show_lone_model_call(item)
@@ -1022,38 +1053,21 @@ class _StepGroup:
             sx={"textTransform": "none", "fontWeight": 400, "justifyContent": "flex-start", "color": "text.secondary"},
             on_click=lambda e: self.toggle(),
         )
-        self.message = pmui.ChatMessage(self.button, **chat._message_params(user, None, compact=True))
+        self.message = chat.step_message(self.button, user)
         self.calls: list[_Step] = []
-
-    @property
-    def members(self) -> list[pmui.ChatMessage]:
-        """The messages of the steps built so far."""
-        return [m for c in self.calls if (m := self.chat._messages.get(id(c))) is not None]
 
     def update(self, calls: list[_Step]):
         if len(calls) == len(self.calls) and all(a is b for a, b in zip(calls, self.calls, strict=True)):
             return
-        kept = {id(c) for c in calls}
-        left = [c for c in self.calls if id(c) not in kept]
         self.calls = calls
-        for call in left:
-            if (message := self.chat._messages.get(id(call))) is not None:
-                message.visible = self.chat._step_visible(call)
         self._sync()
 
     def toggle(self):
-        self.expanded = not self.expanded
-        built = [c for c in self.calls if id(c) in self.chat._unbuilt] if self.expanded else []
-        for call in built:
-            self.chat._build_step(call)
+        self.chat.expand_steps(self, not self.expanded)
         self._sync()
-        self.chat._place(built, None, (), ())
-        self.chat._drop_settled()
-        self.chat._update_usage()
 
     def release(self):
-        for message in self.members:
-            message.visible = True
+        pass
 
     def _sync(self):
         # A group's steps are its tool calls; the model requests in it are counted by the run's usage line.
@@ -1074,8 +1088,6 @@ class _StepGroup:
             # The tooltip is the button's accessible name.
             description=f"{spoken}, {'collapse' if self.expanded else 'expand'}",
         )
-        for message in self.members:
-            message.visible = self.expanded
 
 
 class _CellRow:

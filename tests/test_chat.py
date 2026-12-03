@@ -8,7 +8,7 @@ from panel_agents import events as ev
 from panel_agents.components.chat import AgentChat, Mention
 from panel_agents.components.model_call import ModelCallCard
 from panel_agents.components.tool_call import ToolCallCard
-from panel_agents.state import ModelCallState
+from panel_agents.state import ModelCallState, ToolCallState
 
 
 def run_events():
@@ -372,22 +372,69 @@ def test_folded_calls_are_built_when_their_group_expands():
     assert not any(m.visible for m in members)
 
 
-def test_a_step_group_factory_builds_the_folded_rows():
-    from panel_agents.components.chat import _StepGroup
+class Row:
+    """A step_group row with only the documented attributes."""
 
-    built = []
+    def __init__(self, chat, user):
+        self.chat, self.user = chat, user
+        self.message = chat.step_message(pmui.Typography("steps"), user, css_classes=["row"])
+        self.calls, self.expanded = [], False
+        self.updates, self.released = [], False
 
-    class Rows(_StepGroup):
-        def __init__(self, chat, user):
-            super().__init__(chat, user)
-            built.append((user, self))
+    def update(self, calls):
+        self.calls = list(calls)
+        self.updates.append(self.calls)
 
-    state = RunState.from_events(finished_run("r1"))
-    chat = AgentChat(state, step_group=Rows)
-    ((user, group),) = built
-    assert group_rows(chat) == [group]
-    assert group.message in chat.feed.objects
-    assert group.calls == [state.tool_calls[f"r1-c{k}"] for k in (0, 1)]
+    def release(self):
+        self.released = True
+
+
+def test_a_step_group_row_need_not_be_the_default_one():
+    state = RunState(flush_interval=0)
+    state.apply(ev.RunStarted(run_id="r1"))
+    chat = AgentChat(state, step_group=Row)
+    calls(state, ("a", "read", "ok"), ("b", "list", "ok"), ("c", "check", "ok"))
+    (row,) = group_rows(chat)
+    assert isinstance(row, Row) and row.user == chat.assistant
+    assert "row" in row.message.css_classes
+    folded = [state.tool_calls[c] for c in "abc"]
+    assert row.updates[-1] == folded
+    members = [chat._messages[id(c)] for c in folded]
+    assert not any(m.visible for m in members)
+    chat.expand_steps(row, True)
+    assert row.expanded and all(m.visible for m in members)
+    chat.expand_steps(row, False)
+    assert not any(m.visible for m in members)
+    chat.group_tool_calls = False
+    assert row.released and group_rows(chat) == []
+    assert all(m.visible for m in members)
+
+
+class OneRowPerRun(AgentChat):
+    def fold_steps(self, items):
+        runs = {}
+        for item in items:
+            if isinstance(item, (ToolCallState, ModelCallState)):
+                runs.setdefault(item.run_id, []).append(item)
+        return list(runs.values())
+
+
+def test_fold_steps_chooses_what_folds_and_a_row_can_show_the_steps_itself():
+    state = RunState(flush_interval=0)
+    state.apply(ev.RunStarted(run_id="r1"))
+    chat = OneRowPerRun(state, step_group=Row, show_model_calls=False, show_usage=False)
+    calls(state, ("a", "read", "ok"), ("b", "read", "boom"))
+    state.apply_many([
+        ev.Usage(model="m", input_tokens=1, output_tokens=1, run_id="r1"),
+        ev.TextMessageStart(message_id="m", run_id="r1"),
+        ev.TextMessageContent(message_id="m", delta="Halfway.", run_id="r1"),
+    ])
+    calls(state, ("c", "read", None))
+    (row,) = group_rows(chat)
+    assert [c.tool_call_id for c in row.calls if isinstance(c, ToolCallState)] == ["a", "b", "c"]
+    assert any(isinstance(c, ModelCallState) for c in row.calls)
+    assert not any(m.visible for k, m in chat._messages.items() if k in {id(c) for c in row.calls})
+    assert chat._messages[id(state.messages["m"])].visible
 
 
 def test_view_for_builds_a_folded_call_hidden_in_place():
