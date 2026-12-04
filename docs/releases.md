@@ -1,6 +1,8 @@
 # Release Notes
 
-## 0.1.2 (unreleased)
+## 0.1.2
+
+Hooks for hosts that show a chat's folded steps their own way.
 
 ### Added
 
