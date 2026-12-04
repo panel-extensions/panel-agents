@@ -222,10 +222,15 @@ def test_keyboard_resizing_keeps_to_the_bounds_and_tells_the_page(page):
 
 
 @pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
-def test_toggle_in_page_header_uses_white_text(page, dark):
+def test_toggle_in_page_header_takes_the_app_bars_text_color(page, dark):
+    # A light theme's app bar has dark text, so a fixed white would hide the toggle.
     drawer = AgentDrawer(state=RunState(), main=pmui.Typography("The app"))
     serve_component(page, pmui.Page(title="App", header=[drawer.toggle], main=[drawer], dark_theme=dark))
     toggle = page.locator("button.pa-toggle")
     expect(toggle).to_be_visible()
     wait_until(lambda: "pa-on-appbar" in (toggle.get_attribute("class") or ""), page)
-    expect(toggle).to_have_css("color", "rgb(255, 255, 255)")
+    bar = page.locator(".MuiAppBar-root").first
+    expect(toggle).to_have_css("color", bar.evaluate("el => getComputedStyle(el).color"))
+    # A host that styles its bar light, as panel-flowdash's rail layout does, gets dark text.
+    bar.evaluate("el => { el.style.backgroundColor = '#fff'; el.style.color = 'rgb(33, 33, 33)' }")
+    expect(toggle).to_have_css("color", "rgb(33, 33, 33)")
