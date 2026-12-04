@@ -1,5 +1,11 @@
 # Release Notes
 
+## 0.1.3 (unreleased)
+
+### Fixed
+
+- **Header toggle on a light app bar:** the drawer toggle took a fixed white text colour on any app bar, so it was invisible on a light one, such as a light-theme `pmui.Page` header or an app that styles its bar white. It now takes the app bar's own text colour and follows it when the theme changes.
+
 ## 0.1.2
 
 Hooks for hosts that show a chat's folded steps their own way.
