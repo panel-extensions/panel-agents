@@ -1,6 +1,8 @@
 # Release Notes
 
-## 0.1.3 (unreleased)
+## 0.1.3
+
+A fix for the drawer toggle on light app bars.
 
 ### Fixed
 
