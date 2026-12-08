@@ -574,7 +574,8 @@ def approval_factory(request: ApprovalRequest, state: RunState) -> ApprovalCard:
 class ApprovalQueue(Viewer):
     """
     Lists the pending approvals of a RunState as ApprovalCards, with
-    approve-all / deny-all actions for batches.
+    approve-all / deny-all actions for batches, followed by the questions
+    the agent waits to have answered as QuestionCards.
     """
 
     state = param.ClassSelector(class_=RunState, doc="The RunState whose pending approvals are listed.")
@@ -593,6 +594,14 @@ class ApprovalQueue(Viewer):
     card_factory = param.Callable(default=None, allow_None=True, doc="""
         Optional callable(request, state, **params) returning an ApprovalCard.""")
 
+    show_questions = param.Boolean(default=True, doc="""
+        Whether pending questions are listed after the approvals, to be
+        answered here as in the chat.""")
+
+    question_factory = param.Callable(default=None, allow_None=True, doc="""
+        Optional callable(request, state) returning the widget answering a
+        question; defaults to a QuestionCard.""")
+
     labels = Labels(default=None, allow_None=True, doc="""
         Action labels passed to each card, see ApprovalCard.labels. The
         batch buttons use them too, unless every pending request carries
@@ -606,6 +615,8 @@ class ApprovalQueue(Viewer):
         super().__init__(**params)
         self._cards: dict[str, ApprovalCard] = {}
         self._ordered: list[ApprovalCard] = []
+        # By tool call id: the request a card was built for and the card.
+        self._question_cards: dict[str, tuple[Any, Any]] = {}
         self._count = pmui.Chip(label="0", size="small", color="warning", margin=(0, 8), align="center")
         self._approve_all = pmui.Button(
             icon="done_all", color="success", variant="outlined", size="small",
@@ -641,7 +652,35 @@ class ApprovalQueue(Viewer):
             return self.card_factory(request, self.state, **params)
         return ApprovalCard(request=request, state=self.state, **params)
 
-    @param.depends("state", "state.pending_approvals", "state.approvals", "show_resolved", watch=True)
+    @property
+    def question_cards(self) -> list[Any]:
+        """The cards of the questions listed, in the order shown."""
+        return [card for _, card in self._question_cards.values()]
+
+    def _questions(self) -> list[Any]:
+        if not self.show_questions:
+            return []
+        questions = list(self.state.questions.values()) if self.show_resolved else list(self.state.pending_questions)
+        cards = {}
+        for request in questions:
+            built, card = self._question_cards.get(request.tool_call_id, (None, None))
+            if built is not request:
+                if self.question_factory is not None:
+                    card = self.question_factory(request, self.state)
+                else:
+                    from .question import QuestionCard
+                    card = QuestionCard(request, self.state, user=self.user)
+            cards[request.tool_call_id] = (request, card)
+        for key, (_, card) in self._question_cards.items():
+            if cards.get(key, (None, None))[1] is not card and hasattr(card, "release"):
+                card.release()
+        self._question_cards = cards
+        return [card for _, card in cards.values()]
+
+    @param.depends(
+        "state", "state.pending_approvals", "state.approvals", "state.pending_questions", "state.questions",
+        "show_resolved", "show_questions", watch=True,
+    )
     def _refresh(self):
         requests = list(self.state.approvals.values()) if self.show_resolved else list(self.state.pending_approvals)
         ids = {r.tool_call_id for r in requests}
@@ -653,12 +692,14 @@ class ApprovalQueue(Viewer):
                 card = self._cards[request.tool_call_id] = self._make_card(request)
             cards.append(card)
         self._ordered = cards
-        self._list.objects = cards
+        questions = self._questions()
+        self._list.objects = [*cards, *questions]
         pending = len(self.state.pending_approvals)
-        self._count.label = str(pending)
-        self._count.visible = pending > 0
+        waiting = pending + (len(self.state.pending_questions) if self.show_questions else 0)
+        self._count.label = str(waiting)
+        self._count.visible = waiting > 0
         self._approve_all.visible = self._deny_all.visible = pending > 1
-        self._empty.visible = not cards
+        self._empty.visible = not cards and not questions
         self._update_batch_labels()
 
     @property
@@ -680,6 +721,9 @@ class ApprovalQueue(Viewer):
             if "labels" in card.param:
                 params["labels"] = self.labels
             card.param.update(**params)
+        for _, card in self._question_cards.values():
+            if isinstance(card, param.Parameterized) and "user" in card.param:
+                card.user = self.user
         self._update_batch_labels()
 
     @param.depends("message", watch=True)

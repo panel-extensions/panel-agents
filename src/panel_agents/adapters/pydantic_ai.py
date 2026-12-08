@@ -10,6 +10,10 @@ human decision stays one run in the UI.
 Tools publish artifacts either by awaiting ``publish_artifact(ctx, ...)``
 or by returning ``artifact_return(...)``, which shows the model a short
 summary while the UI receives the full value.
+
+Questions the agent asks the person through pydantic-ai-harness's
+``AskUser(answerer=None)`` are answered the same way as approvals: the
+run waits for ``RunState.answer_question`` and continues as the same run.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from typing import Any
 
 import param
 from pydantic_ai import CancellationToken, CapabilityEvent, CustomEvent, RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelAPIError, ModelRetry, RunCancelled, ToolFailed
 from pydantic_ai.messages import (
     DeferredToolRequestsEvent,
@@ -75,7 +79,7 @@ from .model_trace import (
 )
 
 _log = logging.getLogger(__name__)
-from ..state import ApprovalRequest, RunState, _new_id
+from ..state import ApprovalRequest, QuestionRequest, RunState, _new_id
 
 __all__ = [
     "ActionToolset",
@@ -99,6 +103,54 @@ __all__ = [
 _ARTIFACTS_KEY = "panel_agents.artifacts"
 
 _DENIED_MESSAGE = "The user denied this tool call."
+
+# pydantic-ai-harness's AskUser tool, matched by name so the adapter does not need the harness to import.
+_QUESTION_TOOL = "ask_user_question"
+
+_DECLINED_MESSAGE = "The user declined to answer. Continue without the answer, or ask differently if it is essential."
+
+
+def _question(value: Any) -> dict[str, Any]:
+    value = value if isinstance(value, dict) else {}
+    options = [o if isinstance(o, dict) else {"label": str(o)} for o in value.get("options") or []]
+    return {
+        "header": str(value.get("header") or ""), "question": str(value.get("question") or ""),
+        "options": [{"label": str(o.get("label") or ""), "description": o.get("description")} for o in options],
+        "multi_select": bool(value.get("multi_select")),
+    }
+
+
+def _questions(requests: DeferredToolRequests, call: ToolCallPart) -> list[dict[str, Any]] | None:
+    """The questions an ``ask_user_question`` call deferred, or None for any other deferred call."""
+    kind = getattr(requests, "kind", None)
+    # A toolset wrapper such as PrefixTools may have prefixed the tool's name.
+    if kind is None or not call.tool_name.endswith(_QUESTION_TOOL) or kind(call.tool_call_id) != "question":
+        return None
+    # The questions as the tool received them, after any hook rewrote the call's arguments.
+    questions = (requests.metadata.get(call.tool_call_id) or {}).get("questions")
+    if questions is None:
+        questions = call.args_as_dict().get("questions")
+    return [_question(q) for q in questions] if isinstance(questions, list) else None
+
+
+def _question_result(request: QuestionRequest) -> Any:
+    """What the asking tool returns to the model for the answered or declined ``request``."""
+    try:
+        from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, ask_user_result
+    except ImportError:
+        if request.status != "answered":
+            return _DECLINED_MESSAGE
+        return {a["header"]: [a["custom_answer"]] if a["custom_answer"] is not None else list(a["selected"]) for a in request.answers}
+    asked = AskUserRequest(
+        questions=tuple(Question.model_validate(q) for q in request.questions), id=request.request_id or request.tool_call_id,
+    )
+    if request.status != "answered":
+        return ask_user_result(asked, AskUserResponse(cancelled=True))
+    answers = tuple(
+        AskUserAnswer(header=a["header"], selected=tuple(a["selected"]), custom_answer=a["custom_answer"])
+        for a in request.answers
+    )
+    return ask_user_result(asked, AskUserResponse(answers=answers))
 
 
 @dataclass(kw_only=True)
@@ -560,6 +612,34 @@ class _RunCapability(AbstractCapability[Any]):
 
 
 @dataclass
+class _QuestionCapability(AbstractCapability[Any]):
+    """
+    Answers the questions of ``ask_user_question`` calls from the UI. It
+    runs after every other deferred-call handler, so an ``AskUser`` with an
+    answerer of its own still answers its questions itself.
+    """
+
+    runner: AgentRunner | None = None
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position="innermost")
+
+    async def handle_deferred_tool_calls(self, ctx: RunContext[Any], *, requests: DeferredToolRequests) -> DeferredToolResults | None:
+        calls = [call for call in requests.calls if _questions(requests, call) is not None]
+        if not calls:
+            return None
+        runner = self.runner
+        await asyncio.gather(*(runner._wait_for_answer(call.tool_call_id) for call in calls))
+        results, answered_by = {}, {}
+        for call in calls:
+            request = runner.state.questions[call.tool_call_id]
+            results[call.tool_call_id] = _question_result(request)
+            if request.user:
+                answered_by[call.tool_call_id] = request.user
+        return DeferredToolResults(calls=results, answered_by=answered_by)
+
+
+@dataclass
 class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     """Translates pydantic-ai stream events into panel-agents events."""
 
@@ -673,6 +753,13 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
                 labels=dict(rule.labels) if rule is not None and rule.labels else None,
                 reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
             )
+        for call in event.requests.calls:
+            if (questions := _questions(event.requests, call)) is not None:
+                request_id = (event.requests.metadata.get(call.tool_call_id) or {}).get("request_id")
+                yield ev.QuestionAsked(
+                    tool_call_id=call.tool_call_id, tool_name=call.tool_name, questions=questions,
+                    request_id=request_id if isinstance(request_id, str) else None,
+                )
 
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[ev.Event]:
         part = event.part
@@ -731,7 +818,10 @@ class AgentRunner(param.Parameterized):
     continues the conversation. Tool calls that need approval pause
     the run until every pending request is resolved through
     ``RunState.resolve_approval``; the run then continues as the same
-    run. Tool calls deferred for external execution (``CallDeferred``)
+    run. Questions asked through pydantic-ai-harness's
+    ``AskUser(answerer=None)`` pause it the same way until
+    ``RunState.answer_question`` or ``RunState.cancel_question``. Tool
+    calls deferred for external execution (``CallDeferred``)
     end the run with ``DeferredToolRequests`` as its output, which
     requires the agent's ``output_type`` to include it; continue with
     ``run(deferred_tool_results=...)``.
@@ -793,6 +883,8 @@ class AgentRunner(param.Parameterized):
         self._notes: list[str] = []
         self._waiters: dict[str, asyncio.Future[ev.ApprovalResolved]] = {}
         self._early: dict[str, ev.ApprovalResolved] = {}
+        self._answer_waiters: dict[str, asyncio.Future[ev.QuestionAnswered]] = {}
+        self._early_answers: dict[str, ev.QuestionAnswered] = {}
         self._token: CancellationToken | None = None
         self._capability: _RunCapability | None = None
         self._trace_listeners: list[ModelTraceRecorder] = []
@@ -834,6 +926,9 @@ class AgentRunner(param.Parameterized):
         if isinstance(event, (ev.ArtifactApplied, ev.ArtifactPublished)):
             self._note_artifact_change(event)
             return
+        if isinstance(event, ev.QuestionAnswered):
+            self._on_answer(event)
+            return
         if not isinstance(event, ev.ApprovalResolved):
             return
         # Only the decision the state accepted counts.
@@ -847,6 +942,26 @@ class AgentRunner(param.Parameterized):
                 self._early.setdefault(event.tool_call_id, event)
         elif not future.done():
             future.set_result(event)
+
+    def _on_answer(self, event: ev.QuestionAnswered):
+        request = self.state.questions.get(event.tool_call_id)
+        if request is None or getattr(request, "_answer", None) is not event:
+            return
+        future = self._answer_waiters.get(event.tool_call_id)
+        if future is None:
+            if self.running and event.run_id == self.run_id:
+                self._early_answers.setdefault(event.tool_call_id, event)
+        elif not future.done():
+            future.set_result(event)
+
+    async def _wait_for_answer(self, tool_call_id: str) -> ev.QuestionAnswered:
+        if tool_call_id in self._early_answers:
+            return self._early_answers.pop(tool_call_id)
+        future = self._answer_waiters[tool_call_id] = asyncio.get_running_loop().create_future()
+        try:
+            return await future
+        finally:
+            self._answer_waiters.pop(tool_call_id, None)
 
     def _note_artifact_change(self, event: ev.ArtifactApplied | ev.ArtifactPublished):
         # Changes made outside the agent's tools are reported with the next prompt, so the model's view stays current.
@@ -920,7 +1035,7 @@ class AgentRunner(param.Parameterized):
         if self.model is not None:
             run_kwargs.setdefault("model", self.model)
         capability = self._capability = _RunCapability(runner=self)
-        capabilities = [*run_kwargs.pop("capabilities", []), capability]
+        capabilities = [*run_kwargs.pop("capabilities", []), capability, _QuestionCapability(runner=self)]
         try:
             with _scope(run_id=run_id, actor="agent"):
                 async with self.agent.run_stream_events(
@@ -942,6 +1057,7 @@ class AgentRunner(param.Parameterized):
             self._token = None
             self._capability = None
             self._early.clear()
+            self._early_answers.clear()
             with param.edit_constant(self):
                 self.running = False
         return self._finish(stream, capability)
@@ -958,6 +1074,12 @@ class AgentRunner(param.Parameterized):
             if request.run_id == stream.run_id:
                 self.state.apply(ev.ApprovalResolved(
                     tool_call_id=request.tool_call_id, approved=False, reason=error.message, run_id=stream.run_id,
+                ))
+        for question in list(self.state.pending_questions):
+            if question.run_id == stream.run_id:
+                self.state.apply(ev.QuestionAnswered(
+                    tool_call_id=question.tool_call_id, cancelled=True, reason=error.message, actor="run",
+                    run_id=stream.run_id,
                 ))
         request = self._capability.failed_request() if self._capability is not None else None
         if request is not None and request["request_id"] in self.state.model_calls:

@@ -11,7 +11,7 @@ PUBLIC = {
         "Action", "ActionRegistry", "AgentChat", "AgentDrawer", "ApprovalCard", "ApprovalPolicy", "ApprovalQueue",
         "ApprovalRequest", "ApprovalRule", "Artifact", "ArtifactAction", "ArtifactCell", "ArtifactPane", "ArtifactStore", "ArtifactVersion", "ArtifactView",
         "AuditLog", "GuardrailLog", "HistoryRecorder", "Mention", "MessageState", "ModelCallCard", "ModelCallState",
-        "ModelChoice", "ModelPicker", "Recorder", "RunInfo", "RunSpan", "RunState",
+        "ModelChoice", "ModelPicker", "QuestionCard", "QuestionRequest", "Recorder", "RunInfo", "RunSpan", "RunState",
         "RunTrace", "SchemaForm", "SpanError", "SpanView", "ToolCallCard", "ToolCallState", "current_run_id", "current_tool_call_id", "dump_events", "events",
         "load_events", "load_history", "load_state", "register_diff", "register_renderer",
     ],
@@ -25,12 +25,12 @@ PUBLIC = {
     "panel_agents.context": ["current_run_id", "current_tool_call_id"],
     "panel_agents.components": [
         "AgentChat", "AgentDrawer", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell", "ArtifactPane",
-        "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard", "ModelChoice", "ModelPicker",
-        "RunTrace", "SchemaForm", "SpanView", "ToolCallCard", "approval_factory", "register_renderer", "render",
+        "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard", "ModelChoice", "ModelPicker", "QuestionCard",
+        "RunTrace", "SchemaForm", "SpanView", "ToolCallCard", "approval_factory", "question_factory", "register_renderer", "render",
     ],
     "panel_agents.events": [
         "ApprovalRequested", "ApprovalResolved", "ArtifactApplied", "ArtifactPublished", "ArtifactVersionsDropped", "Custom", "Event",
-        "GuardrailFired", "ModelRequestStarted", "RunError", "RunFinished", "RunStarted", "StateDelta", "StateSnapshot", "StepFinished",
+        "GuardrailFired", "ModelRequestStarted", "QuestionAnswered", "QuestionAsked", "RunError", "RunFinished", "RunStarted", "StateDelta", "StateSnapshot", "StepFinished",
         "StepStarted", "TextMessageContent", "TextMessageEnd", "TextMessageStart", "ThinkingContent", "ThinkingEnd",
         "ThinkingStart", "ToolCallArgs", "ToolCallEnd", "ToolCallResult", "ToolCallStart", "Usage",
     ],
@@ -40,7 +40,7 @@ PUBLIC = {
         "Codec", "FORMAT_VERSION", "HistoryRecorder", "Recorder", "dump_events", "load_events", "load_history", "load_state",
         "register_codec",
     ],
-    "panel_agents.state": ["ApprovalRequest", "MessageState", "ModelCallState", "RunInfo", "RunSpan", "RunState", "SpanError", "ToolCallState"],
+    "panel_agents.state": ["ApprovalRequest", "MessageState", "ModelCallState", "QuestionRequest", "RunInfo", "RunSpan", "RunState", "SpanError", "ToolCallState"],
     "panel_agents.adapters.pydantic_ai": [
         "ActionToolset", "AgentRunner", "Cassette", "CassetteError", "Divergence", "ModelRequestSummary",
         "ModelTraceRecorder", "RecordedFailure", "artifact_return", "fingerprint", "load_messages", "load_model_calls",

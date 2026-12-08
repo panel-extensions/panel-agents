@@ -45,12 +45,12 @@ _DIALOG_SX = {
 class AgentDrawer(Viewer):
     """
     A collapsible right-hand drawer holding an ``AgentChat``, with views
-    of the session's artifacts and pending approvals.
+    of the session's artifacts and pending approvals and questions.
 
     Given ``main``, the drawer renders beside that content and, in the
     persistent variant, narrows it while open. Place ``toggle`` in the
     app's header to open and close it; its badge counts pending
-    approvals. To use the drawer as the contextbar of a ``pmui.Page``
+    approvals and questions. To use the drawer as the contextbar of a ``pmui.Page``
     instead, put ``content`` in the page's ``contextbar``.
 
     >>> drawer = AgentDrawer(runner, main=dashboard, title="Assistant")
@@ -141,7 +141,7 @@ class AgentDrawer(Viewer):
         super().__init__(**params)
         if follow_policy:
             runner.param.watch(lambda e: setattr(self, "can_approve", e.new.can_approve if e.new is not None else None), "approval_policy")
-        self._pending_seen = len(self.state.pending_approvals)
+        self._pending_seen = self._waiting()
 
         chat_params = dict(self.chat_params)
         # The drawer is the chat's frame, so the feed's own card is flat rather than a raised card inside it.
@@ -260,7 +260,7 @@ class AgentDrawer(Viewer):
         self._resize = DrawerResizeNotifier(open=self.open, width=0, height=0, margin=0)
         self._resize.param.watch(lambda e: self._sync_variant(), "window_width")
 
-        self.state.param.watch(self._on_pending, "pending_approvals")
+        self.state.param.watch(self._on_pending, ["pending_approvals", "pending_questions"])
         self._watch_store()
         self.state.param.watch(lambda e: self._watch_store(), "artifacts")
         self._sync_tabs()
@@ -286,7 +286,7 @@ class AgentDrawer(Viewer):
     def toggle(self) -> Viewable:
         """
         A button opening and closing the drawer for the app's header. It
-        shows the number of pending approvals, includes it in its
+        shows the number of pending approvals and questions, includes it in its
         accessible name and reports whether the drawer is open with
         ``aria-expanded``.
         """
@@ -372,7 +372,7 @@ class AgentDrawer(Viewer):
         n = len(self.state.artifacts)
         self._artifacts_badge.content = n
         self._artifacts_badge.visible = chat and self.show_artifacts and n > 0
-        pending = len(self.state.pending_approvals)
+        pending = self._waiting()
         self._pending_bar.visible = chat and self.show_approvals and pending > 0
         self._pending_text.object = f"{pending} {'action waits' if pending == 1 else 'actions wait'} for you"
 
@@ -446,8 +446,12 @@ class AgentDrawer(Viewer):
         self._approvals.can_approve = self.can_approve
         self._artifacts.on_apply = self.on_apply
 
+    def _waiting(self) -> int:
+        """The approvals and questions waiting for a person."""
+        return len(self.state.pending_approvals) + len(self.state.pending_questions)
+
     def _on_pending(self, *events):
-        pending = len(self.state.pending_approvals)
+        pending = self._waiting()
         self._toggle.count = pending
         if pending > self._pending_seen and self.open_on_approval and self._variant == "persistent":
             self.open = True
