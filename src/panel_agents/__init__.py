@@ -3,6 +3,7 @@ from .__version import __version__  # noqa
 from .actions import Action, ActionRegistry
 from .artifacts import Artifact, ArtifactStore, ArtifactVersion, register_diff
 from .audit import AuditLog
+from .capabilities import register_capability_kind
 from .components import (
     AgentChat,
     AgentDrawer,
@@ -84,6 +85,7 @@ __all__ = [
     "load_events",
     "load_history",
     "load_state",
+    "register_capability_kind",
     "register_diff",
     "register_renderer",
 ]

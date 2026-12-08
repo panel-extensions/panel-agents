@@ -264,6 +264,8 @@ class ApprovalRequested(Event):
     labels: dict[str, str] | None = None
     reason: str | None = None
     """Why the call needs approval, when a guardrail rather than the policy asked for it."""
+    timeout: float | None = None
+    """Seconds after which the call is denied if nobody has decided it."""
 
 
 @dataclass(kw_only=True)
@@ -275,6 +277,10 @@ class ApprovalResolved(Event):
     args: dict[str, Any] | None = None
     reason: str | None = None
     user: str | None = None
+    actor: str | None = None
+    """What decided the call when no person did, e.g. ``"ApprovalReviewer"``
+    or ``"timeout"``. Such a decision was made by the run itself, so the
+    approval policy does not check it."""
 
 
 @dataclass(kw_only=True)
@@ -373,9 +379,47 @@ class GuardrailFired(Event):
     tool_name: str | None = None
 
 
+@dataclass(kw_only=True)
+class CapabilityReported(Event):
+    """
+    Something a capability of the agent reported during a run, e.g. a
+    pydantic-ai-harness event such as the context usage it measured, the
+    spend it recorded or a tool call its budget refused.
+    """
+
+    type: ClassVar[str] = "CAPABILITY_REPORTED"
+    kind: str
+    """The namespaced kind, e.g. ``"report_context_usage.measured"``."""
+    summary: str = ""
+    """One line describing it for a person."""
+    severity: Literal["debug", "info", "warning", "block"] = "info"
+    """``debug`` events are recorded but not listed as notes."""
+    data: dict[str, Any] = field(default_factory=dict)
+    """The event's own fields, as JSON-compatible values."""
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+
+
+@dataclass(kw_only=True)
+class NoticeInjected(Event):
+    """
+    A message a capability added to the conversation for the model, e.g. a
+    loop nudge, a near-limit warning or a system reminder.
+    """
+
+    type: ClassVar[str] = "NOTICE_INJECTED"
+    kind: str
+    """The namespaced kind, e.g. ``"detect_loops.nudge"``."""
+    content: str = ""
+    """The text the model was given."""
+    summary: str = ""
+    severity: Literal["debug", "info", "warning", "block"] = "info"
+    tool_call_id: str | None = None
+
+
 _KIT_EVENTS = (
     ArtifactPublished, ArtifactApplied, ArtifactVersionsDropped, ApprovalRequested, ApprovalResolved, QuestionAsked, QuestionAnswered,
-    ModelRequestStarted, Usage, GuardrailFired,
+    ModelRequestStarted, Usage, GuardrailFired, CapabilityReported, NoticeInjected,
 )
 
 __all__ = [name for name, obj in list(globals().items()) if isinstance(obj, type) and issubclass(obj, Event)]

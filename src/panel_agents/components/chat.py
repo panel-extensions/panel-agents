@@ -26,6 +26,7 @@ from ._mentions import MentionChips
 from .approval import ApprovalCard
 from .approval import approval_factory as default_approval_factory
 from .artifact_cell import ArtifactAction, ArtifactCell
+from .capability import CONTEXT_CSS, context_gauge_html, notes_summary
 from .guardrail import guardrail_severity, guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
@@ -198,6 +199,17 @@ class AgentChat(Viewer):
         Whether the guardrails that fired during a finished run are
         summarized under its last message, e.g. "1 guardrail fired:
         Redacted · Tool result".""")
+
+    show_context_usage = param.Boolean(default=True, doc="""
+        Whether a finished run's usage line shows how much of the model's
+        context window its last request used, when a capability such as
+        pydantic-ai-harness's ReportContextUsage measured it.""")
+
+    show_notices = param.Boolean(default=False, doc="""
+        Whether what the agent's capabilities told the model or reported
+        during a finished run, e.g. a loop nudge or a near-limit warning,
+        is summarized under its last message. The run's span lists them
+        either way.""")
 
     on_show_run = param.Callable(default=None, allow_None=True, doc="""
         Called with a run id when a person asks how a finished run's
@@ -735,7 +747,10 @@ class AgentChat(Viewer):
         """A compact message from ``user`` showing ``object``, styled like the chat's step rows."""
         return pmui.ChatMessage(object, **self._message_params(user, None, compact=True, **params))
 
-    @param.depends("group_tool_calls", "show_model_calls", "show_usage", "show_guardrails", "on_show_run", watch=True)
+    @param.depends(
+        "group_tool_calls", "show_model_calls", "show_usage", "show_guardrails", "show_context_usage", "show_notices",
+        "on_show_run", watch=True,
+    )
     def _regroup(self, *_, new=(), tail_from=None):
         """Fold runs of two or more untroubled tool and model calls of one run into a step group."""
         wanted = {id(run[0]): run for run in self.fold_steps(self._rendered) if run}
@@ -907,7 +922,7 @@ class AgentChat(Viewer):
     def _watch_runs(self, *_):
         for run_id, run in self.state.runs.items():
             if run_id not in self._run_watchers:
-                self._run_watchers[run_id] = (run, run.param.watch(self._regroup, ["status", "usage", "guardrails"]))
+                self._run_watchers[run_id] = (run, run.param.watch(self._regroup, ["status", "usage", "guardrails", "capabilities", "notices"]))
         for run_id in [r for r in self._run_watchers if r not in self.state.runs]:
             run, watcher = self._run_watchers.pop(run_id)
             run.param.unwatch(watcher)
@@ -995,7 +1010,10 @@ class AgentChat(Viewer):
         for run_id, run in self.state.runs.items():
             if run.status == "running" or run.parent_run_id is not None:
                 continue
-            if (self.show_usage and run.usage) or (self.show_guardrails and run.guardrails) or linked:
+            if (
+                (self.show_usage and run.usage) or (self.show_guardrails and run.guardrails) or linked
+                or (self.show_context_usage and run.context_usage) or (self.show_notices and run.notes)
+            ):
                 if (message := self._last_shown(run_id)) is not None:
                     wanted[run_id] = message
         for run_id, message in list(self._footers.items()):
@@ -1010,19 +1028,25 @@ class AgentChat(Viewer):
 
     def _usage_row(self, run_id: str, linked: bool):
         run = self.state.runs[run_id]
+        gauge = context_gauge_html(run.context_usage) if self.show_context_usage else ""
         footer = (
-            f'<div class="usage" title="{escape(usage_tooltip(run), quote=True)}">{escape(usage_summary(run))}</div>'
-            if self.show_usage and run.usage else ""
+            f'<div class="usage" title="{escape(usage_tooltip(run), quote=True)}"><span>{escape(usage_summary(run))}</span>{gauge}</div>'
+            if self.show_usage and run.usage else (f'<div class="usage">{gauge}</div>' if gauge else "")
         )
         guarded = guardrail_summary(run.guardrails) if self.show_guardrails else ""
         if guarded:
             severity = guardrail_severity(run.guardrails)
             footer += f'<div class="usage guardrails {severity}">{escape(guarded)}</div>'
+        notes = run.notes if self.show_notices else []
+        if notes:
+            level = " warning" if any(n.severity in ("warning", "block") for n in notes) else ""
+            footer += f'<div class="usage notices{level}">{escape(notes_summary(notes))}</div>'
         row = self._usage_rows.get(run_id)
         if row is not None and row._usage == (footer, linked):
             return row
         usage = pn.pane.HTML(
-            footer, margin=(0, 2, 0, 10), align="center", stylesheets=[USAGE_CSS], css_classes=["run-usage"], visible=bool(footer),
+            footer, margin=(0, 2, 0, 10), align="center", stylesheets=[USAGE_CSS, CONTEXT_CSS], css_classes=["run-usage"],
+            visible=bool(footer),
         )
         if linked:
             link = pmui.Button(

@@ -91,6 +91,13 @@ class ApprovalRequest(param.Parameterized):
 
     user = param.String(default=None, allow_None=True)
 
+    actor = param.String(default=None, allow_None=True, doc="""
+        What decided the call when no person did, e.g. "ApprovalReviewer",
+        or "timeout" when nobody answered in time.""")
+
+    timeout = param.Number(default=None, allow_None=True, doc="""
+        Seconds after which the call is denied if nobody has decided it.""")
+
     requested_at = param.Number(default=None, allow_None=True)
 
     resolved_at = param.Number(default=None, allow_None=True)
@@ -334,6 +341,24 @@ class RunInfo(param.Parameterized):
 
     guardrails = param.List(default=[], item_type=ev.GuardrailFired)
 
+    capabilities = param.List(default=[], item_type=ev.CapabilityReported, doc="""
+        What the agent's capabilities reported during the run, e.g. the
+        context usage measured or a tool call its budget refused.""")
+
+    notices = param.List(default=[], item_type=ev.NoticeInjected, doc="""
+        Messages capabilities added to the conversation for the model,
+        e.g. loop nudges and near-limit warnings.""")
+
+    @property
+    def notes(self) -> list[ev.CapabilityReported | ev.NoticeInjected]:
+        """The capability reports and notices a person should see, oldest first; ``debug`` ones are left out."""
+        return _notes([self])
+
+    @property
+    def context_usage(self) -> ev.CapabilityReported | None:
+        """The run's last context usage measurement, if a capability reported one."""
+        return next((c for c in reversed(self.capabilities) if c.kind == _CONTEXT_KIND), None)
+
     @property
     def input_tokens(self) -> int:
         return sum(u.input_tokens for u in self.usage)
@@ -469,10 +494,30 @@ class RunSpan(_UsageTotals):
     errors: tuple[SpanError, ...]
     questions: tuple[QuestionRequest, ...] = ()
     """The questions the run put to the person, with their answers."""
+    notes: tuple[ev.CapabilityReported | ev.NoticeInjected, ...] = ()
+    """What capabilities reported or told the model, oldest first, without ``debug`` ones."""
 
     @property
     def run_id(self) -> str:
         return self.run.run_id
+
+    @property
+    def context_usage(self) -> ev.CapabilityReported | None:
+        """The last context usage measurement of the run or its child runs."""
+        return _latest_context(self.runs)
+
+
+_CONTEXT_KIND = "report_context_usage.measured"
+
+
+def _latest_context(runs: Iterable[RunInfo]) -> ev.CapabilityReported | None:
+    measured = [c for r in runs if (c := r.context_usage) is not None]
+    return max(measured, key=lambda c: c.timestamp) if measured else None
+
+
+def _notes(runs: Iterable[RunInfo]) -> list[ev.CapabilityReported | ev.NoticeInjected]:
+    notes = [n for r in runs for n in (*r.capabilities, *r.notices) if n.severity != "debug"]
+    return sorted(notes, key=lambda n: n.timestamp)
 
 
 def _span_errors(runs: Iterable[RunInfo], model_calls: Iterable[ModelCallState], tool_calls: Iterable[ToolCallState]) -> tuple[SpanError, ...]:
@@ -483,6 +528,7 @@ def _span_errors(runs: Iterable[RunInfo], model_calls: Iterable[ModelCallState],
         elif r.status == "cancelled":
             errors.append(SpanError("cancelled", r.error or "The run was cancelled.", r))
         errors += [SpanError("guardrail", g.message or g.name, g) for g in r.guardrails if g.severity == "block"]
+        errors += [SpanError("capability", c.summary or c.kind, c) for c in r.capabilities if c.severity == "block"]
     for call in model_calls:
         errors += [SpanError("attempt", a.error or "The request failed.", call) for a in call.attempts]
         if call.status == "failed":
@@ -598,6 +644,11 @@ class RunState(param.Parameterized):
     def events(self) -> list[ev.Event]:
         """The applied events, or the latest ``max_events`` of them."""
         return list(self._events)
+
+    @property
+    def context_usage(self) -> ev.CapabilityReported | None:
+        """The session's latest context usage measurement, from any run."""
+        return _latest_context(self.runs.values())
 
     @property
     def dropped_events(self) -> int:
@@ -1030,6 +1081,7 @@ class RunState(param.Parameterized):
             messages=tuple(i for i in items if isinstance(i, MessageState) and i.role == "assistant" and i.kind == "text"),
             model_calls=model_calls, tool_calls=tool_calls, published=tuple(published), errors=errors,
             questions=tuple(c.question for c in tool_calls if c.question is not None),
+            notes=tuple(_notes(runs)),
         )
 
     # Event handlers
@@ -1164,7 +1216,7 @@ class RunState(param.Parameterized):
             tool_call_id=event.tool_call_id, tool_name=event.tool_name, args=dict(event.args),
             schema=event.schema, description=event.description,
             requested_at=event.timestamp, run_id=event.run_id,
-            labels=dict(event.labels) if event.labels else None, flagged=event.reason,
+            labels=dict(event.labels) if event.labels else None, flagged=event.reason, timeout=event.timeout,
         )
         self.approvals = {**self.approvals, event.tool_call_id: request}
         self.pending_approvals = [*self.pending_approvals, request]
@@ -1191,7 +1243,7 @@ class RunState(param.Parameterized):
         request.param.update(
             status="approved" if event.approved else "denied",
             final_args=event.args if event.approved else None,
-            reason=event.reason, user=event.user, resolved_at=event.timestamp,
+            reason=event.reason, user=event.user, actor=event.actor, resolved_at=event.timestamp,
         )
         self.pending_approvals = [r for r in self.pending_approvals if r is not request]
         if call := self.tool_calls.get(event.tool_call_id):
@@ -1324,6 +1376,14 @@ class RunState(param.Parameterized):
     def _on_guardrail_fired(self, event: ev.GuardrailFired):
         if run := self.runs.get(event.run_id):
             run.guardrails = [*run.guardrails, event]
+
+    def _on_capability_reported(self, event: ev.CapabilityReported):
+        if run := self.runs.get(event.run_id):
+            run.capabilities = [*run.capabilities, event]
+
+    def _on_notice_injected(self, event: ev.NoticeInjected):
+        if run := self.runs.get(event.run_id):
+            run.notices = [*run.notices, event]
 
 
 def _split_pointer(path: str) -> list[str]:
