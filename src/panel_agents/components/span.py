@@ -14,9 +14,12 @@ import panel_material_ui as pmui
 import param
 from panel.viewable import Viewer
 
+from .. import events as ev
+from ..capabilities import context_fraction
 from ..security import _escape_markdown
-from ..state import MessageState, ModelCallState, RunState, ToolCallState, _RunTreeTotals, _span_errors
+from ..state import MessageState, ModelCallState, RunState, ToolCallState, _notes, _RunTreeTotals, _span_errors
 from ._timeline import version_detail, version_label
+from .capability import ERROR_AT, WARNING_AT, context_label
 from .tool_call import _ARTIFACT_ICONS, _format_duration
 from .trace import RunTrace, _release_with_session
 
@@ -36,6 +39,25 @@ _HEADER_CSS = """
 .sv-status.cancelled { font-weight: 500; }
 .sv-status.running { color: var(--mui-palette-primary-main, #1976d2); font-weight: 500; }
 .sv-problems { color: var(--mui-palette-warning-main, #ed6c02); font-weight: 500; }
+.sv-context.warning { color: var(--mui-palette-warning-main, #ed6c02); }
+.sv-context.error { color: var(--mui-palette-error-main, #d32f2f); }
+"""
+
+_NOTES_CSS = """
+:host { width: 100%; }
+.sv-notes {
+  font-family: var(--mui-font-family, inherit); font-size: 0.8125rem; line-height: 1.5;
+  color: var(--mui-palette-text-primary, inherit); margin: 2px 0 4px 0;
+}
+.sv-note { padding: 2px 0 2px 8px; border-left: 3px solid var(--mui-palette-info-main, #0288d1); margin: 4px 0; }
+.sv-note.warning { border-left-color: var(--mui-palette-warning-main, #ed6c02); }
+.sv-note.block { border-left-color: var(--mui-palette-error-main, #d32f2f); }
+.sv-note summary { cursor: pointer; }
+.sv-note-time { color: var(--mui-palette-text-secondary, rgba(127, 127, 127, 0.9)); font-size: 0.75rem; margin-left: 0.5em; }
+.sv-note-content {
+  white-space: pre-wrap; overflow-wrap: anywhere; color: var(--mui-palette-text-secondary, rgba(127, 127, 127, 0.9));
+  font-size: 0.75rem; margin: 2px 0 0 0; max-height: 12em; overflow-y: auto;
+}
 """
 
 _SECTION_CSS = """
@@ -53,6 +75,7 @@ _PROBLEMS = {
     "attempt": ("request retried", "requests retried"),
     "tool_call": ("tool call failed", "tool calls failed"),
     "guardrail": ("step blocked", "steps blocked"),
+    "capability": ("limit reached", "limits reached"),
 }
 
 
@@ -118,13 +141,19 @@ class SpanView(Viewer):
             object="", title="Problems", severity="warning", variant="outlined",
             sizing_mode="stretch_width", visible=False, margin=(4, 0),
         )
+        self._notes_title = pn.pane.HTML(
+            '<div class="sv-section">Notes</div>', margin=0, stylesheets=[_SECTION_CSS], visible=False,
+        )
+        self._notes = pn.pane.HTML(
+            "", sizing_mode="stretch_width", margin=0, stylesheets=[_NOTES_CSS], visible=False, css_classes=["span-notes"],
+        )
         self._published_title = pn.pane.HTML(
             '<div class="sv-section">Published</div>', margin=0, stylesheets=[_SECTION_CSS], visible=False,
         )
         self._published = pmui.MenuList(items=[], dense=True, sizing_mode="stretch_width", margin=0, visible=False)
         self._published.on_click(self._on_published_click)
         self._body = pn.Column(
-            self._unrecorded, self._problems, self._trace, self._published_title, self._published,
+            self._unrecorded, self._problems, self._trace, self._notes_title, self._notes, self._published_title, self._published,
             sizing_mode="stretch_width", margin=0,
         )
         self._layout = pn.Column(
@@ -137,6 +166,7 @@ class SpanView(Viewer):
             self.state.param.watch(self._on_runs, "runs"),
             self.state.param.watch(self._watch_store, "artifacts"),
         ]
+        self._unsubscribe = self.state.subscribe(self._on_event)
         self._watch_store()
         self._trace._on_refresh = self._refresh_header
         self._bind()
@@ -153,6 +183,7 @@ class SpanView(Viewer):
         if self._released:
             return
         self._released = True
+        self._unsubscribe()
         for watcher in self._state_watchers:
             self.state.param.unwatch(watcher)
         self._state_watchers = []
@@ -175,6 +206,10 @@ class SpanView(Viewer):
 
     def _on_runs(self, *_):
         self._refresh()
+
+    def _on_event(self, event: ev.Event):
+        if isinstance(event, (ev.CapabilityReported, ev.NoticeInjected)) and self.run_id and event.run_id in self.state._run_tree(self.run_id):
+            self._refresh_header()
 
     def _watch_store(self, *_):
         if self._store_watcher is not None:
@@ -223,6 +258,24 @@ class SpanView(Viewer):
                 text = f"Sub-run {name} {verb}." if self.redacted else f"Sub-run {name} {verb}: {e.message}"
             lines.append(_escape_markdown(text))
         self._problems.param.update(object="\n\n".join(lines), visible=bool(lines))
+        self._refresh_notes(runs)
+
+    def _refresh_notes(self, runs):
+        notes = _notes(runs)
+        self._notes.object = "".join(self._note_html(n) for n in notes)
+        self._notes.visible = self._notes_title.visible = bool(notes)
+
+    def _note_html(self, note: ev.CapabilityReported | ev.NoticeInjected) -> str:
+        summary = escape(note.summary or note.kind)
+        when = f'<span class="sv-note-time">{escape(_time(note.timestamp))}</span>' if note.timestamp else ""
+        content = note.content if isinstance(note, ev.NoticeInjected) else ""
+        # What the model was told is shown as plain text; it can quote tool output.
+        if content and not self.redacted:
+            return (
+                f'<details class="sv-note {note.severity}"><summary>{summary}{when}</summary>'
+                f'<div class="sv-note-content">{escape(content)}</div></details>'
+            )
+        return f'<div class="sv-note {note.severity}">{summary}{when}</div>'
 
     def _refresh_published(self, *_):
         if self._released or self._run is None:
@@ -253,6 +306,12 @@ class SpanView(Viewer):
         totals = _RunTreeTotals(tuple(runs))
         if totals.cached_share:
             meta.append(f"<span>{totals.cached_share:.0%} of input from cache</span>")
+        measured = [c for r in runs if (c := r.context_usage) is not None]
+        if measured:
+            context = max(measured, key=lambda c: c.timestamp)
+            fraction = context_fraction(context.data) or 0
+            level = "error" if fraction >= ERROR_AT else "warning" if fraction >= WARNING_AT else ""
+            meta.append(f'<span class="sv-context {level}">{escape(context_label(context))}</span>')
         counts: dict[str, int] = {}
         for error in errors:
             # The run's own failure or cancellation is its status.

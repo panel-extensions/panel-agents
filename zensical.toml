@@ -16,6 +16,7 @@ nav = [
     {"Require Approval" = "how-to/approvals.md"},
     {"Show Guardrails" = "how-to/guardrails.md"},
     {"Let the Agent Ask Questions" = "how-to/questions.md"},
+    {"Show Harness Capabilities" = "how-to/harness.md"},
     {"Document Artifacts" = "how-to/document-artifacts.md"},
     {"Act on the Page" = "how-to/ui-actions.md"},
     {"Serve Tools over MCP" = "how-to/mcp.md"},

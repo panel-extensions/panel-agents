@@ -46,6 +46,10 @@ class ApprovalRule:
         for a plan step. It is recorded on the ``ApprovalRequested``
         event, so replayed sessions show the same words. See
         ``ApprovalCard.labels`` for the keys.
+    timeout
+        Seconds to wait for a decision before the call is denied, with
+        the reason recorded, so a run nobody attends still finishes.
+        None uses the policy's ``timeout``.
     """
 
     tool: str
@@ -56,7 +60,11 @@ class ApprovalRule:
 
     labels: Mapping[str, str] | None = None
 
+    timeout: float | None = None
+
     def __post_init__(self):
+        if self.timeout is not None and self.timeout <= 0:
+            raise ValueError(f"timeout must be a positive number of seconds, not {self.timeout!r}.")
         if self.labels is not None:
             object.__setattr__(self, "labels", FrozenLabels(check_labels(self.labels)))
 
@@ -91,6 +99,10 @@ class ApprovalPolicy:
     that tool. Calls matching no rule need no approval from the policy,
     though tools can still ask for it themselves.
 
+    ``timeout`` is how many seconds a call waits for a decision before it
+    is denied, for every rule without a ``timeout`` of its own and for
+    calls that tools put to a person themselves. None waits indefinitely.
+
     >>> policy = ApprovalPolicy([
     ...     "save_*",
     ...     ApprovalRule("run_sql", when=lambda args: not args["sql"].lower().startswith("select")),
@@ -100,11 +112,20 @@ class ApprovalPolicy:
     True
     """
 
-    def __init__(self, rules: Sequence[ApprovalRule | str] = ()):
+    def __init__(self, rules: Sequence[ApprovalRule | str] = (), *, timeout: float | None = None):
+        if timeout is not None and timeout <= 0:
+            raise ValueError(f"timeout must be a positive number of seconds, not {timeout!r}.")
         self.rules: list[ApprovalRule] = [ApprovalRule(rule) if isinstance(rule, str) else rule for rule in rules]
+        self.timeout = timeout
 
     def __repr__(self) -> str:
-        return f"ApprovalPolicy({self.rules!r})"
+        timeout = f", timeout={self.timeout!r}" if self.timeout is not None else ""
+        return f"ApprovalPolicy({self.rules!r}{timeout})"
+
+    def timeout_for(self, tool_name: str, args: dict[str, Any] | None = None) -> float | None:
+        """Seconds a call waits for a decision before it is denied, or None to wait indefinitely."""
+        rule = self.rule_for(tool_name, args)
+        return rule.timeout if rule is not None and rule.timeout is not None else self.timeout
 
     def rule_for(self, tool_name: str, args: dict[str, Any] | None = None) -> ApprovalRule | None:
         """The first rule matching the call, if any."""

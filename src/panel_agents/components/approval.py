@@ -211,6 +211,15 @@ def _current_user() -> str | None:
         return None
 
 
+def _format_timeout(seconds: float | None) -> str:
+    if seconds is None:
+        return ""
+    if seconds < 90:
+        return f"{seconds:g} seconds"
+    minutes = seconds / 60
+    return f"{minutes:.0f} minutes" if minutes < 90 else f"{minutes / 60:.1f} hours"
+
+
 def _format_time(ts: float | None) -> str:
     if ts is None:
         return ""
@@ -303,6 +312,11 @@ class ApprovalCard(Viewer):
         )
         self._policy = pmui.Alert(object="", severity="info", variant="outlined", visible=False, sizing_mode="stretch_width", margin=(4, 4))
         self._error = pmui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(4, 4))
+        self._expires = pmui.Typography(
+            f"Denied automatically if nobody decides within {_format_timeout(self.request.timeout)}." if self.request.timeout else "",
+            variant="caption", color="text.secondary", visible=bool(self.request.timeout), margin=(4, 4, 0, 4),
+            css_classes=["approval-timeout"],
+        )
         # The guardrail's message can quote the flagged text, which an attacker may control.
         self._flagged = pmui.Alert(
             object=_escape_markdown(self.request.flagged or ""), title="Flagged by a guardrail", severity="warning",
@@ -348,7 +362,10 @@ class ApprovalCard(Viewer):
                 self._header.objects = [self._title, self._description, self._edit_toggle]
             else:
                 self._header.objects = [self._title, self._edit_toggle]
-            body = [self._header, self._flagged, self._args_pane, self._form_holder, self._diff_section, self._reason, self._policy, self._error, self._actions_row]
+            body = [
+                self._header, self._flagged, self._args_pane, self._form_holder, self._diff_section, self._reason,
+                self._policy, self._error, self._expires, self._actions_row,
+            ]
             self._layout.param.update(
                 variant="elevation", elevation=0, margin=(2, 0),
                 sx={
@@ -365,7 +382,10 @@ class ApprovalCard(Viewer):
             if self._description is not None:
                 self._description.param.update(margin=(0, 4, 8, 4), styles={})
                 body.append(self._description)
-            body += [self._flagged, self._args_pane, self._form_holder, self._diff_section, self._reason, self._policy, self._error, self._actions_row]
+            body += [
+                self._flagged, self._args_pane, self._form_holder, self._diff_section, self._reason,
+                self._policy, self._error, self._expires, self._actions_row,
+            ]
             self._layout.param.update(
                 variant="outlined", margin=(6, 0),
                 sx={"padding": "12px 14px", "borderLeft": "4px solid", "borderLeftColor": "warning.main", "borderRadius": "8px"},
@@ -536,7 +556,14 @@ class ApprovalCard(Viewer):
         edits = _diff_args(request.args, request.final_args) if approved and request.final_args is not None else []
         labels = self.resolved_labels
         verdict = (labels["approved_edited"] if edits else labels["approved"]) if approved else labels["denied"]
-        who = f" by **{_escape_markdown(request.user)}**" if request.user else ""
+        if request.user:
+            who = f" by **{_escape_markdown(request.user)}**"
+        elif request.actor == "timeout":
+            who = " automatically"
+        elif request.actor:
+            who = f" by **{_escape_markdown(request.actor)}**"
+        else:
+            who = ""
         when = f" at {_format_time(request.resolved_at)}" if request.resolved_at else ""
         items = [
             pmui.Row(

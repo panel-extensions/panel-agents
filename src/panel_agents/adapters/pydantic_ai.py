@@ -19,6 +19,7 @@ run waits for ``RunState.answer_question`` and continues as the same run.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import logging
@@ -37,8 +38,12 @@ from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ModelAPIError, ModelRetry, RunCancelled, ToolFailed
 from pydantic_ai.messages import (
     DeferredToolRequestsEvent,
+    DeferredToolResultsEvent,
+    EnqueuedMessagesEvent,
     FunctionToolResultEvent,
+    ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -62,6 +67,7 @@ from pydantic_core import to_jsonable_python
 
 from .. import events as ev
 from ..actions import Action, ActionRegistry
+from ..capabilities import describe
 from ..context import _scope, current_run_id
 from ..policy import ApprovalPolicy
 from ..recording import _dump_event
@@ -512,6 +518,111 @@ def _guardrail_fired(event: _GuardrailEvent) -> ev.GuardrailFired:
     )
 
 
+@dataclass(kw_only=True)
+class _CompactionEvent(CapabilityEvent, namespace="panel_agents"):
+    messages_before: int
+    messages_after: int
+    messages_changed: int = 0
+    receipt: str | None = None
+
+
+_CAPABILITY_BASE_FIELDS = frozenset(("kind", "capability_id", "tool_call_id", "tool_name", "event_kind"))
+
+_TOOL_BUDGET_REFUSAL = "pydantic-ai-harness.tool_budgets.refusal"
+
+_CLIP = 2000
+
+
+def _clip(value: Any) -> Any:
+    # Capability events can carry whole files or tool outputs; the UI and recordings only need their gist.
+    if isinstance(value, str):
+        return value if len(value) <= _CLIP else value[: _CLIP - 1] + "…"
+    if isinstance(value, dict):
+        return {k: _clip(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clip(v) for v in value]
+    return value
+
+
+def _event_data(event: Any) -> dict[str, Any]:
+    fields = dataclasses.fields(event) if dataclasses.is_dataclass(event) else ()
+    data = {f.name: getattr(event, f.name) for f in fields if f.name not in _CAPABILITY_BASE_FIELDS}
+    return _clip(to_jsonable_python(data, fallback=str))
+
+
+def _capability_reported(kind: str, data: dict[str, Any], **params) -> ev.CapabilityReported:
+    severity, summary = describe(kind, data)
+    return ev.CapabilityReported(kind=kind, summary=summary, severity=severity, data=data, **params)
+
+
+def _part_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        return "\n".join(_part_text(c) for c in content)
+    text = to_jsonable_python(content, fallback=str)
+    return text if isinstance(text, str) else json.dumps(text, default=str)
+
+
+def _notice_kind(part: Any) -> str | None:
+    # Capability parts (pydantic-ai's CapabilityPart, newer than our floor) carry a namespaced kind and a source.
+    kind = getattr(part, "kind", None)
+    if isinstance(kind, str) and "." in kind and hasattr(part, "source") and hasattr(part, "content"):
+        return kind
+    return None
+
+
+def _notice(part: Any, kind: str) -> ev.NoticeInjected:
+    severity, summary = describe(kind)
+    return ev.NoticeInjected(kind=kind, content=_clip(_part_text(part.content)), summary=summary, severity=severity)
+
+
+def _without_system_prompts(message: Any) -> Any:
+    # Dynamic system prompts are re-evaluated on every run, which is not compaction.
+    if isinstance(message, ModelRequest):
+        return [p for p in message.parts if not isinstance(p, SystemPromptPart)]
+    return message
+
+
+def _same(a: Any, b: Any) -> bool:
+    return a is b or _without_system_prompts(a) == _without_system_prompts(b)
+
+
+def _kept(sent: list[Any], known: list[Any]) -> bool:
+    """Whether ``sent`` starts with every message of ``known``, unchanged."""
+    return len(sent) >= len(known) and all(_same(a, b) for a, b in zip(sent, known, strict=False))
+
+
+def _receipt(messages: list[Any]) -> str | None:
+    for message in reversed(messages):
+        for part in getattr(message, "parts", ()):
+            if _notice_kind(part) == "compaction.receipt":
+                return _part_text(part.content)
+    return None
+
+
+def _deciders(ctx: RunContext[Any], own: AbstractCapability[Any]) -> list[str]:
+    """Names of the run's other capabilities that can resolve deferred tool calls, e.g. ApprovalReviewer."""
+    try:
+        capabilities = getattr(ctx, "capabilities", None) or {}
+    except Exception:
+        return []
+    base = AbstractCapability.handle_deferred_tool_calls
+    names = []
+    for capability in capabilities.values():
+        if capability is own or getattr(type(capability), "handle_deferred_tool_calls", base) is base:
+            continue
+        names.append(type(capability).__name__)
+    return list(dict.fromkeys(names))
+
+
+def _format_seconds(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:g} s"
+    minutes = seconds / 60
+    return f"{minutes:.0f} min" if minutes < 90 else f"{minutes / 60:.1f} h"
+
+
 @dataclass
 class _RunCapability(AbstractCapability[Any]):
     """Run-scoped hooks that need the run context rather than the event stream."""
@@ -519,6 +630,41 @@ class _RunCapability(AbstractCapability[Any]):
     runner: AgentRunner | None = None
     request: dict[str, Any] | None = None
     messages: list[Any] = field(default_factory=list)
+    prior: list[Any] = field(default_factory=list)
+    """The history the run was given."""
+    made: list[Any] = field(default_factory=list)
+    """The run's own messages as they were made, before any compaction."""
+    compacted: bool = False
+    _sent: list[Any] | None = None
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        deciders = _deciders(ctx, self)
+        self.runner._stream.decider = deciders[0] if len(deciders) == 1 else "agent"
+
+    def _record(self, sent: list[Any], response: ModelResponse) -> _CompactionEvent | None:
+        known = self._sent if self._sent is not None else self.prior
+        kept = _kept(sent, known)
+        last = max((i for i, m in enumerate(sent) if isinstance(m, ModelResponse)), default=-1)
+        # The first request's new messages are what follows the history the run was given.
+        new = sent[len(known):] if self._sent is None and kept else sent[last + 1:]
+        event = None
+        if not kept:
+            self.compacted = True
+            changed = sum(not _same(a, b) for a, b in zip(sent, known, strict=False)) if len(sent) >= len(known) else 0
+            event = _CompactionEvent(
+                messages_before=len(known) + len(new), messages_after=len(sent), messages_changed=changed, receipt=_receipt(sent),
+            )
+        self.made = [*self.made, *new, response]
+        self._sent = [*sent, response]
+        return event
+
+    def run_messages(self, messages: list[Any]) -> list[Any]:
+        """The messages this run added to ``messages``, its final history, as they were before any compaction."""
+        if not self.compacted:
+            return list(messages[len(self.prior):])
+        last = self.made[-1] if self.made else None
+        end = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is last), None)
+        return [*self.made, *messages[end + 1:]] if end is not None else list(self.made)
 
     async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         self.runner._tool_defs.update({td.name: td for td in tool_defs})
@@ -556,6 +702,8 @@ class _RunCapability(AbstractCapability[Any]):
             "request_id": request_id,
         }
         response = replace(response, metadata={**(response.metadata or {}), _METADATA_KEY: stamp})
+        if (compaction := self._record(list(ctx.messages), response)) is not None:
+            await ctx.emit(compaction)
         for i, attempt in enumerate(getattr(response, "failed_attempts", None) or [], start=1):
             usage = attempt.usage
             cost = getattr(usage, "cost", None) if usage is not None else None
@@ -600,7 +748,9 @@ class _RunCapability(AbstractCapability[Any]):
         if not requests.approvals:
             return None
         runner = self.runner
-        decisions = await asyncio.gather(*(runner._wait_for_decision(call.tool_call_id) for call in requests.approvals))
+        # Cards are shown only for the calls still undecided here, so one a reviewer approved never asks a person.
+        await runner._show_approvals(requests.approvals)
+        decisions = await asyncio.gather(*(runner._decide(call.tool_call_id) for call in requests.approvals))
         approvals: dict[str, ToolApproved | ToolDenied] = {}
         for call, decision in zip(requests.approvals, decisions, strict=True):
             if not decision.approved:
@@ -662,8 +812,13 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     tool_defs: dict[str, ToolDefinition] = field(default_factory=dict)
     validated_args: dict[str, dict[str, Any]] = field(default_factory=dict)
     approval_policy: ApprovalPolicy | None = None
+    decider: str = "agent"
+    """Who decided approvals the runner did not put to a person: the run's one other deferred-call handler, if it has one."""
+    on_deferred: Any = None
 
     error: Exception | None = None
+    _requested: dict[str, ev.ApprovalRequested] = field(default_factory=dict)
+    _shown: set[str] = field(default_factory=set)
     _text_id: str | None = None
     _thinking_id: str | None = None
     _response_text_id: str | None = None
@@ -753,28 +908,61 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             yield ev.ToolCallEnd(tool_call_id=part.tool_call_id)
 
     async def handle_deferred_tool_requests(self, event: DeferredToolRequestsEvent) -> AsyncIterator[ev.Event]:
+        # The requests are only shown once the run's deferred-call handlers had their say: see AgentRunner._show_approvals.
         for call in event.requests.approvals:
             tool_def = self.tool_defs.get(call.tool_name)
             args = self.validated_args.get(call.tool_call_id, call.args_as_dict())
             rule = self.approval_policy.rule_for(call.tool_name, args) if self.approval_policy else None
             guardrail = (event.requests.metadata.get(call.tool_call_id) or {}).get(_GUARDRAIL_KEY)
-            yield ev.ApprovalRequested(
+            self._requested[call.tool_call_id] = self._stamp(ev.ApprovalRequested(
                 tool_call_id=call.tool_call_id, tool_name=call.tool_name, args=args,
                 schema=tool_def.parameters_json_schema if tool_def else None,
                 description=tool_def.description if tool_def else None,
                 labels=dict(rule.labels) if rule is not None and rule.labels else None,
                 reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
+                timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
+            ))
+        if self.on_deferred is not None:
+            self.on_deferred()
+        return
+        yield
+
+    async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[ev.Event]:
+        # Calls another handler decided before the runner's own, e.g. ApprovalReviewer, are recorded with who decided.
+        for tool_call_id, result in event.results.approvals.items():
+            requested = self._requested.get(tool_call_id)
+            if tool_call_id in self._shown or requested is None:
+                continue
+            self._shown.add(tool_call_id)
+            yield replace(requested, timeout=None)
+            approved = result is True or isinstance(result, ToolApproved)
+            args = getattr(result, "override_args", None) if approved else None
+            reason = None if approved else (getattr(result, "message", None) or _DENIED_MESSAGE)
+            yield ev.ApprovalResolved(
+                tool_call_id=tool_call_id, approved=approved, args=args, reason=reason, actor=self.decider,
             )
         for call in event.requests.calls:
             # Shown read-only until _QuestionCapability receives the call: an AskUser answerer may answer it first.
             if (asked := _question_asked(event.requests, call, False)) is not None:
                 yield asked
 
+    async def handle_enqueued_messages(self, event: EnqueuedMessagesEvent) -> AsyncIterator[ev.Event]:
+        parts = event.parts or [p for m in event.messages for p in getattr(m, "parts", ())]
+        for part in parts:
+            if (kind := _notice_kind(part)) is not None:
+                yield _notice(part, kind)
+
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[ev.Event]:
         part = event.part
         metadata = part.metadata if isinstance(part.metadata, dict) else {}
         for artifact in metadata.get(_ARTIFACTS_KEY, []):
             yield self._artifact(artifact, part.tool_call_id)
+        origin = metadata.get("origin")
+        if isinstance(origin, str) and origin.startswith(_TOOL_BUDGET_REFUSAL):
+            yield _capability_reported(
+                "tool_budgets.refused", {"tool_name": part.tool_name, "reason": metadata.get("reason")},
+                tool_call_id=part.tool_call_id, tool_name=part.tool_name,
+            )
         # A denial is already recorded by the ApprovalResolved event that caused it.
         if part.outcome == "denied":
             return
@@ -805,6 +993,8 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             yield _guardrail_fired(event)
         elif isinstance(event, _ModelRequestEvent):
             yield ev.ModelRequestStarted(request_id=event.request_id, model=event.model)
+        elif isinstance(event, _CompactionEvent):
+            yield _capability_reported("compaction.applied", _event_data(event))
         elif isinstance(event, _UsageEvent):
             timing = {}
             if event.started is not None and event.duration is not None:
@@ -815,6 +1005,12 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
                 request_id=event.request_id, tool_call_ids=list(event.tool_call_ids), error=event.error,
                 finish_reason=event.finish_reason, provider_response_id=event.provider_response_id,
                 attempt_of=event.attempt_of,
+            )
+        else:
+            # Matched by kind, e.g. "spend_limits.recorded", so no capability library needs to be imported.
+            yield _capability_reported(
+                event.kind or type(event).__name__, _event_data(event),
+                tool_call_id=event.tool_call_id, tool_name=event.tool_name,
             )
 
 
@@ -845,7 +1041,14 @@ class AgentRunner(param.Parameterized):
 
     deps = param.Parameter(default=None, doc="Dependencies passed to every run.")
 
-    messages = param.List(default=[], doc="Message history carried across runs.")
+    messages = param.List(default=[], doc="""
+        Message history carried across runs, as pydantic-ai returns it: a
+        compaction capability may have dropped or shortened messages in it.""")
+
+    transcript = param.List(default=[], doc="""
+        The whole conversation as it was made, with the messages compaction
+        dropped or shortened in ``messages`` kept as they were. Assigning
+        ``messages`` starts it anew from them.""")
 
     thread_id = param.String(default=None, allow_None=True, doc="Thread id recorded on each run.")
 
@@ -902,7 +1105,12 @@ class AgentRunner(param.Parameterized):
         self._answer_waiters: dict[str, asyncio.Future[ev.QuestionAnswered]] = {}
         self._early_answers: dict[str, ev.QuestionAnswered] = {}
         self._token: CancellationToken | None = None
+        self._own_update = False
+        if self.messages and not self.transcript:
+            self.transcript = list(self.messages)
         self._capability: _RunCapability | None = None
+        self._stream: _PanelEventStream | None = None
+        self._requests_seen = asyncio.Event()
         self._trace_listeners: list[ModelTraceRecorder] = []
         self._unsubscribe = self.state.subscribe(self._on_event)
         self.state._decision_check = self._refusal
@@ -1016,6 +1224,35 @@ class AgentRunner(param.Parameterized):
             run_id = run.parent_run_id if run is not None else None
         return False
 
+    async def _show_approvals(self, calls: list[ToolCallPart]):
+        stream = self._stream
+        # The stream builds the requests from the DeferredToolRequestsEvent pydantic-ai emits before calling handlers.
+        await self._requests_seen.wait()
+        self._requests_seen.clear()
+        for call in calls:
+            if call.tool_call_id in stream._shown or (requested := stream._requested.get(call.tool_call_id)) is None:
+                continue
+            stream._shown.add(call.tool_call_id)
+            self.state.apply(requested)
+
+    async def _decide(self, tool_call_id: str) -> ev.ApprovalResolved:
+        request = self.state.approvals.get(tool_call_id)
+        timeout = request.timeout if request is not None else None
+        if timeout is None:
+            return await self._wait_for_decision(tool_call_id)
+        try:
+            return await asyncio.wait_for(self._wait_for_decision(tool_call_id), timeout)
+        except TimeoutError:
+            reason = f"Nobody decided within {_format_seconds(timeout)}."
+            if request.status == "pending":
+                self.state.apply(ev.ApprovalResolved(
+                    tool_call_id=tool_call_id, approved=False, reason=reason, actor="timeout", run_id=request.run_id,
+                ))
+            self._early.pop(tool_call_id, None)
+            # A person may have decided in the same instant; the decision the state accepted counts.
+            decision = getattr(request, "_decision", None)
+            return decision or ev.ApprovalResolved(tool_call_id=tool_call_id, approved=False, reason=reason, actor="timeout")
+
     async def _wait_for_decision(self, tool_call_id: str) -> ev.ApprovalResolved:
         if tool_call_id in self._early:
             return self._early.pop(tool_call_id)
@@ -1051,8 +1288,10 @@ class AgentRunner(param.Parameterized):
         stream = _PanelEventStream(
             run_id=run_id, thread_id=self.thread_id, agent_name=self.agent.name,
             input=prompt, tool_defs=self._tool_defs, validated_args=self._validated,
-            approval_policy=self.approval_policy,
+            approval_policy=self.approval_policy, on_deferred=self._requests_seen.set,
         )
+        self._stream = stream
+        self._requests_seen.clear()
         model_prompt = prompt
         if self._notes and isinstance(prompt, str):
             model_prompt = "\n".join(f"[{note}]" for note in self._notes) + "\n\n" + prompt
@@ -1060,7 +1299,7 @@ class AgentRunner(param.Parameterized):
         run_kwargs = {**self.run_kwargs, **kwargs, "run_id": run_id}
         if self.model is not None:
             run_kwargs.setdefault("model", self.model)
-        capability = self._capability = _RunCapability(runner=self)
+        capability = self._capability = _RunCapability(runner=self, prior=list(self.messages))
         capabilities = [*run_kwargs.pop("capabilities", []), capability, _QuestionCapability(runner=self)]
         try:
             with _scope(run_id=run_id, actor="agent"):
@@ -1082,6 +1321,7 @@ class AgentRunner(param.Parameterized):
             _unstreamed.pop(run_id, None)
             self._token = None
             self._capability = None
+            self._stream = None
             self._early.clear()
             self._early_answers.clear()
             with param.edit_constant(self):
@@ -1136,10 +1376,10 @@ class AgentRunner(param.Parameterized):
     def _finish(self, stream: _PanelEventStream, capability: _RunCapability) -> Any:
         result: AgentRunResult | None = stream._result
         if stream.cancelled is not None:
-            self.messages = list(stream.cancelled.all_messages())
+            self._keep(capability, stream.cancelled.all_messages())
             capability.stamp_interrupted(self.messages)
         elif result is not None:
-            self.messages = list(result.all_messages())
+            self._keep(capability, result.all_messages())
         with param.edit_constant(self):
             self.error = stream.error
             if result is not None and isinstance(result.output, DeferredToolRequests):
@@ -1155,6 +1395,23 @@ class AgentRunner(param.Parameterized):
                 raise stream.error
             return None
         return result.output if result is not None else None
+
+    def _keep(self, capability: _RunCapability, messages: list[Any]):
+        # The next run continues from the history as compaction left it, as compaction expects; the
+        # transcript keeps what was actually said.
+        messages = list(messages)
+        transcript = [*self.transcript, *capability.run_messages(messages)]
+        self._own_update = True
+        try:
+            self.param.update(messages=messages, transcript=transcript)
+        finally:
+            self._own_update = False
+
+    @param.depends("messages", watch=True)
+    def _restart_transcript(self):
+        # History assigned from outside, e.g. restored with load_messages or cleared, starts the transcript anew.
+        if not getattr(self, "_own_update", False):
+            self.transcript = list(self.messages)
 
     def unavailable_reason(self, model: Any) -> str | None:
         """
