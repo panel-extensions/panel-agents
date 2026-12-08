@@ -292,6 +292,10 @@ class QuestionAsked(Event):
     """Each with a ``header`` the answer is keyed by, the ``question`` text,
     ``options`` (dicts with a ``label`` and an optional ``description``) and
     ``multi_select``. A question without options takes a free-text answer."""
+    answerable: bool = True
+    """Whether the run waits for the person's answer. False while it is
+    unknown, e.g. when an answerer of the run's own may answer instead; a
+    later ``QuestionAsked`` for the same call can make it answerable."""
 
 
 @dataclass(kw_only=True)

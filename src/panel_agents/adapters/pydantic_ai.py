@@ -107,7 +107,7 @@ _DENIED_MESSAGE = "The user denied this tool call."
 # pydantic-ai-harness's AskUser tool, matched by name so the adapter does not need the harness to import.
 _QUESTION_TOOL = "ask_user_question"
 
-_DECLINED_MESSAGE = "The user declined to answer. Continue without the answer, or ask differently if it is essential."
+_QUESTION_UNANSWERED = "The run ended before the questions were answered."
 
 
 def _question(value: Any) -> dict[str, Any]:
@@ -133,14 +133,21 @@ def _questions(requests: DeferredToolRequests, call: ToolCallPart) -> list[dict[
     return [_question(q) for q in questions] if isinstance(questions, list) else None
 
 
+def _question_asked(requests: DeferredToolRequests, call: ToolCallPart, answerable: bool) -> ev.QuestionAsked | None:
+    if (questions := _questions(requests, call)) is None:
+        return None
+    request_id = (requests.metadata.get(call.tool_call_id) or {}).get("request_id")
+    return ev.QuestionAsked(
+        tool_call_id=call.tool_call_id, tool_name=call.tool_name, questions=questions, answerable=answerable,
+        request_id=request_id if isinstance(request_id, str) else None,
+    )
+
+
 def _question_result(request: QuestionRequest) -> Any:
     """What the asking tool returns to the model for the answered or declined ``request``."""
-    try:
-        from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, ask_user_result
-    except ImportError:
-        if request.status != "answered":
-            return _DECLINED_MESSAGE
-        return {a["header"]: [a["custom_answer"]] if a["custom_answer"] is not None else list(a["selected"]) for a in request.answers}
+    # Only the harness defers question calls, so it is installed whenever one arrives.
+    from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, ask_user_result
+
     asked = AskUserRequest(
         questions=tuple(Question.model_validate(q) for q in request.questions), id=request.request_id or request.tool_call_id,
     )
@@ -625,10 +632,15 @@ class _QuestionCapability(AbstractCapability[Any]):
         return CapabilityOrdering(position="innermost")
 
     async def handle_deferred_tool_calls(self, ctx: RunContext[Any], *, requests: DeferredToolRequests) -> DeferredToolResults | None:
-        calls = [call for call in requests.calls if _questions(requests, call) is not None]
-        if not calls:
+        asked = [(call, event) for call in requests.calls if (event := _question_asked(requests, call, True)) is not None]
+        if not asked:
             return None
         runner = self.runner
+        for _, event in asked:
+            # Only now is it known that no answerer of the run's own took the call, so the person may answer it.
+            event.run_id = runner.run_id
+            runner.state.apply(event)
+        calls = [call for call, _ in asked]
         await asyncio.gather(*(runner._wait_for_answer(call.tool_call_id) for call in calls))
         results, answered_by = {}, {}
         for call in calls:
@@ -754,12 +766,9 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
                 reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
             )
         for call in event.requests.calls:
-            if (questions := _questions(event.requests, call)) is not None:
-                request_id = (event.requests.metadata.get(call.tool_call_id) or {}).get("request_id")
-                yield ev.QuestionAsked(
-                    tool_call_id=call.tool_call_id, tool_name=call.tool_name, questions=questions,
-                    request_id=request_id if isinstance(request_id, str) else None,
-                )
+            # Shown read-only until _QuestionCapability receives the call: an AskUser answerer may answer it first.
+            if (asked := _question_asked(event.requests, call, False)) is not None:
+                yield asked
 
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[ev.Event]:
         part = event.part
@@ -863,6 +872,13 @@ class AgentRunner(param.Parameterized):
         Rules deciding which tool calls need approval and who may give
         it. Applies to every tool the agent can call during a run.""")
 
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook ``(request, user) -> bool`` deciding who may answer
+        or skip the questions the agent asks. ``RunState.answer_question``
+        and ``cancel_question`` refuse others with ``PermissionError``, and
+        ``AgentChat`` and ``AgentDrawer`` show them the questions read-only.
+        None lets anyone answer.""")
+
     running = param.Boolean(default=False, constant=True)
 
     run_id = param.String(default=None, allow_None=True, constant=True, doc="Id of the current or last run.")
@@ -890,6 +906,7 @@ class AgentRunner(param.Parameterized):
         self._trace_listeners: list[ModelTraceRecorder] = []
         self._unsubscribe = self.state.subscribe(self._on_event)
         self.state._decision_check = self._refusal
+        self.state._answer_check = self._answer_refusal
 
     @param.depends("run_kwargs", watch=True, on_init=True)
     def _check_run_kwargs(self):
@@ -921,6 +938,15 @@ class AgentRunner(param.Parameterized):
             except Exception as e:
                 return f"Invalid arguments for {request.tool_name}: {e}"
         return None if policy.can_decide(request, user, final) else f"{who} may not approve this {request.tool_name} call."
+
+    def _answer_refusal(self, request: QuestionRequest, user: str | None) -> str | None:
+        if self.can_answer is None:
+            return None
+        try:
+            permitted = bool(self.can_answer(request, user))
+        except Exception:
+            permitted = False
+        return None if permitted else f"{user or 'This user'} may not answer these questions."
 
     def _on_event(self, event: ev.Event):
         if isinstance(event, (ev.ArtifactApplied, ev.ArtifactPublished)):
@@ -1065,8 +1091,17 @@ class AgentRunner(param.Parameterized):
     def _apply(self, stream: _PanelEventStream, event: ev.Event):
         if isinstance(event, ev.RunError):
             self._close(stream, event)
-        else:
-            self.state.apply(event)
+            return
+        if isinstance(event, ev.RunFinished):
+            self._close_questions(stream.run_id, _QUESTION_UNANSWERED)
+        self.state.apply(event)
+
+    def _close_questions(self, run_id: str, reason: str):
+        for question in list(self.state.questions.values()):
+            if question.run_id == run_id and question.status == "pending":
+                self.state.apply(ev.QuestionAnswered(
+                    tool_call_id=question.tool_call_id, cancelled=True, reason=reason, actor="run", run_id=run_id,
+                ))
 
     def _close(self, stream: _PanelEventStream, error: ev.RunError):
         # Approvals of a dead run can no longer be acted on, so close them before the error.
@@ -1075,12 +1110,7 @@ class AgentRunner(param.Parameterized):
                 self.state.apply(ev.ApprovalResolved(
                     tool_call_id=request.tool_call_id, approved=False, reason=error.message, run_id=stream.run_id,
                 ))
-        for question in list(self.state.pending_questions):
-            if question.run_id == stream.run_id:
-                self.state.apply(ev.QuestionAnswered(
-                    tool_call_id=question.tool_call_id, cancelled=True, reason=error.message, actor="run",
-                    run_id=stream.run_id,
-                ))
+        self._close_questions(stream.run_id, error.message)
         request = self._capability.failed_request() if self._capability is not None else None
         if request is not None and request["request_id"] in self.state.model_calls:
             self.state.apply(ev.Usage(

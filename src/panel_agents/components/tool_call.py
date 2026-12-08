@@ -286,7 +286,8 @@ class ToolCallCard(Viewer):
         self._step.param.watch(lambda e: setattr(self, "collapsed", e.new), "collapsed")
         self._approval_watcher = None
         self._question_watcher = None
-        self._question_card: QuestionCard | None = None
+        self._question_card: Any = None
+        self._question_factory_used: Callable | None = None
         self._rendered_result = None
         self._deferred = False
         self._unwatch_artifacts: Callable[[], None] | None = None
@@ -490,18 +491,24 @@ class ToolCallCard(Viewer):
         if request is None:
             self._question.param.update(objects=[], visible=False)
             return
-        if request.status == "pending" and self.question_factory is not None and not self.redacted:
-            widget = self.question_factory(request, self.state)
-        elif self._question_card is not None and self._question_card.request is request:
-            # A resolved or read-only card follows its request by itself.
-            widget = self._question_card
+        factory = None if self.redacted else self.question_factory
+        current = self._question_card
+        if current is not None and getattr(current, "request", None) is request and (
+            request.status != "pending" or self._question_factory_used is factory
+        ):
+            # A card follows its request by itself; rebuilding it would drop a half-typed answer.
+            widget = current
+        elif request.status == "pending" and factory is not None:
+            widget = factory(request, self.state)
         else:
             widget = QuestionCard(request, self.state, redacted=self.redacted, readonly=True)
+            factory = None
+        if widget is not current:
+            if current is not None and hasattr(current, "release"):
+                current.release()
+            self._question_card, self._question_factory_used = widget, factory
         if isinstance(widget, QuestionCard):
             widget.embedded = True
-            if widget is not self._question_card and self._question_card is not None:
-                self._question_card.release()
-            self._question_card = widget
         self._question.param.update(objects=[widget], visible=True)
         self._update_header()
 
@@ -530,7 +537,8 @@ class ToolCallCard(Viewer):
             self._question_watcher[0].param.unwatch(self._question_watcher[1])
             self._question_watcher = None
         if self._question_card is not None:
-            self._question_card.release()
+            if hasattr(self._question_card, "release"):
+                self._question_card.release()
             self._question_card = None
         if self._state_watcher is not None:
             self.state.param.unwatch(self._state_watcher)

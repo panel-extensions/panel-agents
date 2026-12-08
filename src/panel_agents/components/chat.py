@@ -29,6 +29,7 @@ from .artifact_cell import ArtifactAction, ArtifactCell
 from .guardrail import guardrail_severity, guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
+from .question import QuestionCard
 from .question import question_factory as default_question_factory
 from .tool_call import ToolCallCard, _format_duration
 
@@ -139,6 +140,11 @@ class AgentChat(Viewer):
         Permission hook ``(request, user) -> bool`` set on the approval
         cards the default factory creates. Defaults to the runner's
         ``approval_policy.can_approve`` when it has one.""")
+
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook ``(request, user) -> bool`` set on the question
+        cards the default factory creates; refused users see the questions
+        read-only. Defaults to the runner's ``can_answer``.""")
 
     user = param.String(default="User", doc="Name shown for user messages.")
 
@@ -279,9 +285,14 @@ class AgentChat(Viewer):
         follow_policy = "can_approve" not in params and isinstance(runner, param.Parameterized) and "approval_policy" in runner.param
         if follow_policy and runner.approval_policy is not None:
             params["can_approve"] = runner.approval_policy.can_approve
+        follow_answer = "can_answer" not in params and isinstance(runner, param.Parameterized) and "can_answer" in runner.param
+        if follow_answer:
+            params["can_answer"] = runner.can_answer
         super().__init__(**params)
         if follow_policy:
             runner.param.watch(lambda e: setattr(self, "can_approve", e.new.can_approve if e.new is not None else None), "approval_policy")
+        if follow_answer:
+            runner.param.watch(lambda e: setattr(self, "can_answer", e.new), "can_answer")
         feed_params = {
             "sizing_mode": "stretch_both", "show_activity_dot": False, "min_height": 300,
             **self.feed_params,
@@ -589,7 +600,7 @@ class AgentChat(Viewer):
                 label=self.tool_labels.get(item.tool_name), show_artifact=self._chip_shown,
             )
             self._watch(self, lambda e, c=card: setattr(c, "approval_factory", self._approval_factory()), ["approval_factory", "can_approve"])
-            self._watch(self, lambda e, c=card: setattr(c, "question_factory", self._question_factory()), "question_factory")
+            self._watch(self, lambda e, c=card: setattr(c, "question_factory", self._question_factory()), ["question_factory", "can_answer"])
             self._watch(self, lambda e, c=card, i=item: setattr(c, "label", self.tool_labels.get(i.tool_name)), "tool_labels")
         self._views[id(item)] = card
         message = pmui.ChatMessage(card, **params)
@@ -1047,7 +1058,16 @@ class AgentChat(Viewer):
         return None
 
     def _question_factory(self):
-        return None if self.readonly else self.question_factory
+        factory, can_answer = (None if self.readonly else self.question_factory), self.can_answer
+        if factory is None or can_answer is None:
+            return factory
+
+        def build(request, state):
+            view = factory(request, state)
+            if isinstance(view, QuestionCard) and view.can_answer is None:
+                view.can_answer = can_answer
+            return view
+        return build
 
     def _approval_factory(self):
         factory, can_approve = self.approval_factory, self.can_approve

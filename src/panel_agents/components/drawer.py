@@ -117,6 +117,10 @@ class AgentDrawer(Viewer):
         Permission hook ``(request, user) -> bool`` for approvals.
         Defaults to the runner's ``approval_policy.can_approve``.""")
 
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook ``(request, user) -> bool`` for answering the
+        agent's questions. Defaults to the runner's ``can_answer``.""")
+
     on_apply = param.Callable(default=None, allow_None=True, doc="""
         Callback ``(artifact, version)`` applying a version of a document
         artifact to the host app; see ``ArtifactView.on_apply``.""")
@@ -138,9 +142,14 @@ class AgentDrawer(Viewer):
         follow_policy = "can_approve" not in params and isinstance(runner, param.Parameterized) and "approval_policy" in runner.param
         if "can_approve" not in params and (policy := getattr(runner, "approval_policy", None)) is not None:
             params["can_approve"] = policy.can_approve
+        follow_answer = "can_answer" not in params and isinstance(runner, param.Parameterized) and "can_answer" in runner.param
+        if follow_answer:
+            params["can_answer"] = runner.can_answer
         super().__init__(**params)
         if follow_policy:
             runner.param.watch(lambda e: setattr(self, "can_approve", e.new.can_approve if e.new is not None else None), "approval_policy")
+        if follow_answer:
+            runner.param.watch(lambda e: setattr(self, "can_answer", e.new), "can_answer")
         self._pending_seen = self._waiting()
 
         chat_params = dict(self.chat_params)
@@ -150,7 +159,7 @@ class AgentDrawer(Viewer):
             **chat_params.pop("feed_params", {}),
         }
         self._chat = AgentChat(
-            state=self.state, runner=self.runner, can_approve=self.can_approve,
+            state=self.state, runner=self.runner, can_approve=self.can_approve, can_answer=self.can_answer,
             **{"feed_params": feed_params, "on_show_run": self.show_run, **chat_params},
         )
         self._artifacts = ArtifactPane(state=self.state, on_apply=self.on_apply, show_list=False, on_show_run=self.show_run)
@@ -163,7 +172,7 @@ class AgentDrawer(Viewer):
             label="Artifact", options={}, size="small", sizing_mode="stretch_width", margin=(8, 8, 0, 8),
         )
         self._artifact_select.param.watch(self._on_artifact_select, "value")
-        self._approvals = ApprovalQueue(self.state, can_approve=self.can_approve, title="Pending approvals")
+        self._approvals = ApprovalQueue(self.state, can_approve=self.can_approve, can_answer=self.can_answer, title="Pending approvals")
 
         self._views = {
             "chat": pmui.Column(self._chat, sizing_mode="stretch_both", margin=0),
@@ -440,10 +449,10 @@ class AgentDrawer(Viewer):
             main = pmui.Column(self.main, sizing_mode="stretch_both", margin=0, styles={"min-width": "0"})
             self._layout.objects = [main, self._drawer, self._resize]
 
-    @param.depends("can_approve", "on_apply", watch=True)
+    @param.depends("can_approve", "can_answer", "on_apply", watch=True)
     def _propagate(self):
-        self._chat.can_approve = self.can_approve
-        self._approvals.can_approve = self.can_approve
+        self._chat.param.update(can_approve=self.can_approve, can_answer=self.can_answer)
+        self._approvals.param.update(can_approve=self.can_approve, can_answer=self.can_answer)
         self._artifacts.on_apply = self.on_apply
 
     def _waiting(self) -> int:

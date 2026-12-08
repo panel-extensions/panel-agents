@@ -18,11 +18,11 @@ from typing import Any
 import panel as pn
 import panel_material_ui as pmui
 import param
-from panel.viewable import Viewer
+from panel.viewable import Viewable, Viewer
 
 from .._labels import APPROVAL_LABELS, Labels, _is_default, _lower, approval_labels
 from ..security import _escape_markdown, _plain_typography, inert_markdown
-from ..state import ApprovalRequest, RunState
+from ..state import ApprovalRequest, QuestionRequest, RunState
 from ._schema_form import SchemaForm, infer_schema, resolve_schema
 
 _MISSING = object()
@@ -602,6 +602,10 @@ class ApprovalQueue(Viewer):
         Optional callable(request, state) returning the widget answering a
         question; defaults to a QuestionCard.""")
 
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook ``(request, user) -> bool`` passed to each
+        QuestionCard; refused users see the questions read-only.""")
+
     labels = Labels(default=None, allow_None=True, doc="""
         Action labels passed to each card, see ApprovalCard.labels. The
         batch buttons use them too, unless every pending request carries
@@ -616,7 +620,7 @@ class ApprovalQueue(Viewer):
         self._cards: dict[str, ApprovalCard] = {}
         self._ordered: list[ApprovalCard] = []
         # By tool call id: the request a card was built for and the card.
-        self._question_cards: dict[str, tuple[Any, Any]] = {}
+        self._question_cards: dict[str, tuple[QuestionRequest, Viewable]] = {}
         self._count = pmui.Chip(label="0", size="small", color="warning", margin=(0, 8), align="center")
         self._approve_all = pmui.Button(
             icon="done_all", color="success", variant="outlined", size="small",
@@ -653,11 +657,11 @@ class ApprovalQueue(Viewer):
         return ApprovalCard(request=request, state=self.state, **params)
 
     @property
-    def question_cards(self) -> list[Any]:
+    def question_cards(self) -> list[Viewable]:
         """The cards of the questions listed, in the order shown."""
         return [card for _, card in self._question_cards.values()]
 
-    def _questions(self) -> list[Any]:
+    def _questions(self) -> list[Viewable]:
         if not self.show_questions:
             return []
         questions = list(self.state.questions.values()) if self.show_resolved else list(self.state.pending_questions)
@@ -669,7 +673,7 @@ class ApprovalQueue(Viewer):
                     card = self.question_factory(request, self.state)
                 else:
                     from .question import QuestionCard
-                    card = QuestionCard(request, self.state, user=self.user)
+                    card = QuestionCard(request, self.state, user=self.user, can_answer=self.can_answer)
             cards[request.tool_call_id] = (request, card)
         for key, (_, card) in self._question_cards.items():
             if cards.get(key, (None, None))[1] is not card and hasattr(card, "release"):
@@ -714,7 +718,7 @@ class ApprovalQueue(Viewer):
         self._approve_all.label = labels["approve_all"]
         self._deny_all.label = labels["deny_all"]
 
-    @param.depends("can_approve", "require_reason", "user", "labels", watch=True)
+    @param.depends("can_approve", "can_answer", "require_reason", "user", "labels", watch=True)
     def _propagate(self):
         for card in self._cards.values():
             params = dict(can_approve=self.can_approve, require_reason=self.require_reason, user=self.user)
@@ -722,8 +726,8 @@ class ApprovalQueue(Viewer):
                 params["labels"] = self.labels
             card.param.update(**params)
         for _, card in self._question_cards.values():
-            if isinstance(card, param.Parameterized) and "user" in card.param:
-                card.user = self.user
+            if isinstance(card, param.Parameterized):
+                card.param.update({k: v for k, v in (("user", self.user), ("can_answer", self.can_answer)) if k in card.param})
         self._update_batch_labels()
 
     @param.depends("message", watch=True)

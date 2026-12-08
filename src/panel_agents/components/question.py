@@ -51,6 +51,7 @@ class _Field:
             )
             if not question.get("multi_select"):
                 # A radio group falls back to its first option; nothing is picked until the person does.
+                # pmui has no public option for an unselected group yet, so this sets its private flag.
                 self.choices._allows_none = True
                 self.choices.value = None
         self.text = None
@@ -147,6 +148,13 @@ class QuestionCard(Viewer):
         Whether to hide the questions and answers, showing only whether
         they were answered.""")
 
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook called as can_answer(request, user). When it returns
+        False the questions are shown read-only with policy_message.""")
+
+    policy_message = param.String(default="You are not permitted to answer these questions.", doc="""
+        Explanation shown when can_answer or the runner's own hook refuses the current user.""")
+
     error = param.String(default="", doc="Message explaining why the last answer was refused.")
 
     def __init__(self, request: QuestionRequest | None = None, state: RunState | None = None, **params):
@@ -173,7 +181,13 @@ class QuestionCard(Viewer):
             sizing_mode="stretch_width", margin=(0, 0, 6, 0),
         )
         self._layout = pmui.Paper(sizing_mode="stretch_width", margin=(6, 0), css_classes=["question-card"])
-        self._watcher = self.request.param.watch(self._render, "status")
+        # Built once and shown or hidden: a question becoming answerable right after it is asked must not swap the
+        # card's children twice in a row, which the browser can drop.
+        self._form: pmui.Column | None = None
+        self._notice = _plain_typography("", variant="caption", color="text.secondary", margin=(4, 2, 0, 2))
+        self._readonly_view = pmui.Column(self._summary(), self._notice, sizing_mode="stretch_width", margin=0)
+        self._redacted_notice = _plain_typography("", variant="body2", margin=0)
+        self._watcher = self.request.param.watch(self._render, ["status", "answerable"])
         self._update_controls()
         self._render()
 
@@ -183,6 +197,20 @@ class QuestionCard(Viewer):
     @property
     def current_user(self) -> str | None:
         return self.user or _current_user()
+
+    @property
+    def permitted(self) -> bool:
+        """Whether the current user may answer, by this card's ``can_answer`` and the runner's."""
+        request, user = self.request, self.current_user
+        check = getattr(self.state, "_answer_check", None)
+        if check is not None and check(request, user):
+            return False
+        if self.can_answer is None:
+            return True
+        try:
+            return bool(self.can_answer(request, user))
+        except Exception:
+            return False
 
     @property
     def answers(self) -> list[dict[str, Any] | None]:
@@ -211,9 +239,12 @@ class QuestionCard(Viewer):
         if any(a is None for a in answers):
             self.error = "Answer every question first, or skip."
             return False
+        if not self.permitted:
+            self.error = self.policy_message
+            return False
         try:
             self.state.answer_question(self.request.tool_call_id, answers, user=self.current_user)
-        except ValueError as e:
+        except (PermissionError, ValueError) as e:
             self.error = str(e)
             return False
         self.error = ""
@@ -221,9 +252,12 @@ class QuestionCard(Viewer):
 
     def cancel(self) -> bool:
         """Decline to answer; the agent is told the person skipped the questions."""
+        if not self.permitted:
+            self.error = self.policy_message
+            return False
         try:
             self.state.cancel_question(self.request.tool_call_id, user=self.current_user)
-        except ValueError as e:
+        except (PermissionError, ValueError) as e:
             self.error = str(e)
             return False
         self.error = ""
@@ -233,7 +267,7 @@ class QuestionCard(Viewer):
     def _show_error(self):
         self._error.param.update(object=_escape_markdown(self.error), visible=bool(self.error))
 
-    @param.depends("embedded", watch=True)
+    @param.depends("embedded", "can_answer", "user", "policy_message", watch=True)
     def _render(self, *_):
         request = self.request
         pending = request.status == "pending"
@@ -245,17 +279,35 @@ class QuestionCard(Viewer):
             sx = {"padding": "12px 14px", "borderLeft": "4px solid", "borderRadius": "8px"}
             self._layout.param.update(variant="outlined", margin=(6, 0))
         self._layout.sx = {**sx, "borderLeftColor": color}
-        if pending and not self.redacted and not self.readonly:
-            numbered = len(self._fields) > 1
-            actions = pmui.Row(pn.Spacer(sizing_mode="stretch_width"), self._skip, self._send, sizing_mode="stretch_width", margin=0)
-            self._layout.objects = [self._title, *(f.view(numbered) for f in self._fields), self._error, actions]
-        elif pending and self.redacted:
-            self._layout.objects = [pmui.Typography("Waiting for an answer.", variant="body2", margin=0)]
-        elif pending:
-            waiting = pmui.Typography("Waiting for an answer.", variant="caption", color="text.secondary", margin=(4, 2, 0, 2))
-            self._layout.objects = [self._summary(), waiting]
-        else:
+        if not pending:
             self._layout.objects = [self._summary()]
+            return
+        answerable = request.answerable and not self.readonly
+        permitted = answerable and self.permitted
+        if not request.answerable:
+            text = "Waiting for the run's answerer."
+        elif answerable and not permitted:
+            text = self.policy_message
+        else:
+            text = "Waiting for an answer."
+        if self.redacted:
+            self._redacted_notice.object = _escape_markdown(text)
+            objects = [self._redacted_notice]
+        else:
+            if permitted and self._form is None:
+                numbered = len(self._fields) > 1
+                actions = pmui.Row(pn.Spacer(sizing_mode="stretch_width"), self._skip, self._send, sizing_mode="stretch_width", margin=0)
+                self._form = pmui.Column(
+                    self._title, *(f.view(numbered) for f in self._fields), self._error, actions,
+                    sizing_mode="stretch_width", margin=0,
+                )
+            if self._form is not None:
+                self._form.visible = permitted
+            self._notice.object = _escape_markdown(text)
+            self._readonly_view.visible = not permitted
+            objects = [view for view in (self._form, self._readonly_view) if view is not None]
+        if [id(o) for o in self._layout.objects] != [id(o) for o in objects]:
+            self._layout.objects = objects
 
     def _summary(self) -> pmui.Column:
         request = self.request
@@ -321,9 +373,9 @@ def _qa_html(rows: list[tuple[str, str, str]]) -> pn.pane.HTML:
     return pn.pane.HTML(f'<div class="qa">{body}</div>', stylesheets=[_QA_CSS], sizing_mode="stretch_width", margin=0)
 
 
-def question_factory(request: QuestionRequest, state: RunState) -> QuestionCard:
+def question_factory(request: QuestionRequest, state: RunState, **params) -> QuestionCard:
     """Build a QuestionCard, matching the ``Callable[[QuestionRequest, RunState], Viewable]`` hook."""
-    return QuestionCard(request=request, state=state)
+    return QuestionCard(request=request, state=state, **params)
 
 
 __all__ = ["QuestionCard", "question_factory"]

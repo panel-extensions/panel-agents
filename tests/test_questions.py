@@ -6,13 +6,14 @@ import pytest
 pytest.importorskip("pydantic_ai_harness")
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import PrefixTools
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
-from pydantic_ai.capabilities import PrefixTools
 from pydantic_ai_harness import AskUser
 from pydantic_ai_harness.ask_user import DECLINED, AskUserAnswer, AskUserResponse
 
-from panel_agents import RunState, events as ev
+from panel_agents import RunState
+from panel_agents import events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner
 from panel_agents.recording import dump_events, load_events
 
@@ -62,7 +63,7 @@ def make_runner(answerer=None, **kwargs):
 
 def on_question(state, action):
     def callback(event):
-        if isinstance(event, ev.QuestionAsked):
+        if isinstance(event, ev.QuestionAsked) and event.answerable:
             asyncio.get_running_loop().call_soon(action, event)
     return state.subscribe(callback)
 
@@ -114,7 +115,7 @@ async def test_answered_before_the_handler_waits():
     state = runner.state
 
     def callback(event):
-        if isinstance(event, ev.QuestionAsked):
+        if isinstance(event, ev.QuestionAsked) and event.answerable:
             state.answer_question(event.tool_call_id, ANSWERS)
 
     state.subscribe(callback)
@@ -166,7 +167,7 @@ async def test_cancelling_the_run_closes_the_question():
     state = runner.state
     request = state.questions["q-1"]
     assert (request.status, request.actor) == ("cancelled", "run")
-    assert request.reason == state.runs[runner.run_id].error
+    assert "interrupted" in request.reason
     assert state.runs[runner.run_id].status == "cancelled"
     assert not state.pending_questions and not state.running
 
@@ -185,6 +186,108 @@ async def test_an_answerer_of_the_runs_own_answers_first():
     assert (request.status, request.actor) == ("answered", "answerer")
     assert request.answer_for("Region") == ["EU"] and request.answer_for("Metrics") == ["all of them"]
     assert not runner.state.pending_questions
+
+
+async def test_questions_an_answerer_of_the_runs_own_waits_on_are_not_answerable():
+    release = asyncio.Event()
+    seen = {}
+
+    async def answerer(request):
+        await release.wait()
+        return AskUserResponse(answers=(
+            AskUserAnswer(header="Region", selected=("EU",)), AskUserAnswer(header="Metrics", selected=("Units",)),
+        ))
+
+    runner = make_runner(answerer=answerer)
+    state = runner.state
+
+    def check(event):
+        request = state.questions[event.tool_call_id]
+        seen["answerable"], seen["pending"] = request.answerable, list(state.pending_questions)
+        with pytest.raises(ValueError, match="answerer of its own"):
+            state.answer_question(event.tool_call_id, ANSWERS, user="bob")
+        with pytest.raises(ValueError, match="answerer of its own"):
+            state.cancel_question(event.tool_call_id)
+        release.set()
+
+    def callback(event):
+        if isinstance(event, ev.QuestionAsked):
+            asyncio.get_running_loop().call_soon(check, event)
+
+    state.subscribe(callback)
+    output = json.loads(await runner.run("Build the report"))
+
+    assert seen == {"answerable": False, "pending": []}
+    assert output == {"Metrics": ["Units"], "Region": ["EU"]}
+    request = state.questions["q-1"]
+    assert (request.status, request.actor, request.user) == ("answered", "answerer", None)
+    assert request.answer_for("Region") == ["EU"]
+    assert not any(isinstance(e, ev.QuestionAsked) and e.answerable for e in state.events)
+
+
+async def test_an_answerer_that_fails_closes_the_question():
+    from pydantic_ai.exceptions import ModelRetry
+
+    calls = []
+
+    async def answerer(request):
+        calls.append(request)
+        raise ModelRetry("Nobody is around to answer.")
+
+    def model(messages, info):
+        returns = [p for m in messages if isinstance(m, ModelRequest) for p in m.parts]
+        if not tool_returns(messages) and not any(type(p).__name__ == "RetryPromptPart" for p in returns):
+            return ModelResponse(parts=[ToolCallPart("ask_user_question", {"questions": QUESTIONS}, tool_call_id="q-1")])
+        return ModelResponse(parts=[TextPart("I picked EU.")])
+
+    runner = AgentRunner(Agent(streaming(model), capabilities=[AskUser(answerer=answerer)]), RunState(flush_interval=0))
+    assert await runner.run("Build the report") == "I picked EU."
+
+    state = runner.state
+    request = state.questions["q-1"]
+    assert (request.status, request.actor) == ("cancelled", "answerer")
+    assert "Nobody is around" in request.reason
+    assert not state.pending_questions and state.tool_calls["q-1"].status == "failed"
+    assert state.runs[runner.run_id].status == "finished"
+
+
+async def test_a_question_left_pending_is_closed_when_the_run_finishes():
+    runner = make_runner()
+    state = runner.state
+    # A QuestionAsked without the tool call reaching the runner, as a custom adapter might send.
+    state.apply(ev.QuestionAsked(tool_call_id="x-1", questions=QUESTIONS, run_id="other"))
+    on_question(state, lambda e: e.tool_call_id == "q-1" and state.answer_question(e.tool_call_id, ANSWERS))
+
+    def stray(event):
+        if isinstance(event, ev.RunStarted):
+            state.apply(ev.QuestionAsked(tool_call_id="x-2", questions=QUESTIONS, run_id=event.run_id))
+
+    state.subscribe(stray)
+    await runner.run("Build the report")
+    assert (state.questions["x-2"].status, state.questions["x-2"].actor) == ("cancelled", "run")
+    assert state.questions["x-1"].status == "pending"
+    assert state.pending_questions == [state.questions["x-1"]]
+
+
+async def test_can_answer_restricts_who_answers():
+    runner = make_runner()
+    runner.can_answer = lambda request, user: user == "ann"
+    state = runner.state
+    refused = []
+
+    def answer(event):
+        try:
+            state.answer_question(event.tool_call_id, ANSWERS, user="bob")
+        except PermissionError as e:
+            refused.append(str(e))
+        with pytest.raises(PermissionError):
+            state.cancel_question(event.tool_call_id)
+        state.answer_question(event.tool_call_id, ANSWERS, user="ann")
+
+    on_question(state, answer)
+    assert json.loads(await runner.run("Build the report"))["Region"] == ["US"]
+    assert refused == ["bob may not answer these questions."]
+    assert state.questions["q-1"].user == "ann"
 
 
 async def test_a_prefixed_question_tool_is_matched_by_name():
@@ -378,3 +481,86 @@ def test_queue_and_drawer_count_questions_with_approvals():
     assert queue._count.label == "1" and queue.question_cards == []
     assert drawer.toggle.count == 1
     assert ApprovalQueue(state, show_questions=False)._count.label == "1"
+
+
+def test_questions_waiting_on_the_runs_answerer_are_read_only_until_they_reach_the_person():
+    from panel_agents import AgentChat, AgentDrawer, ApprovalQueue, QuestionCard
+
+    state = RunState(flush_interval=0)
+    state.apply_many([
+        ev.RunStarted(run_id="r"),
+        ev.ToolCallStart(tool_call_id="q-1", tool_name="ask_user_question", run_id="r"),
+        ev.ToolCallEnd(tool_call_id="q-1", run_id="r"),
+        ev.QuestionAsked(tool_call_id="q-1", tool_name="ask_user_question", run_id="r", questions=QUESTIONS, answerable=False),
+    ])
+    request = state.questions["q-1"]
+    assert not request.answerable and not state.pending_questions
+
+    card = QuestionCard(request, state)
+    assert card._form is None and "answerer" in html_of(card)
+    chat_card = AgentChat(state).view_for(state.tool_calls["q-1"])
+    assert "answerer" in html_of(chat_card._question)
+    queue = ApprovalQueue(state)
+    assert queue._count.label == "0" and queue.question_cards == []
+
+    class Runner:
+        def __init__(self, state):
+            self.state = state
+
+    drawer = AgentDrawer(Runner(state))
+    assert drawer.toggle.count == 0
+
+    state.apply(ev.QuestionAsked(tool_call_id="q-1", tool_name="ask_user_question", run_id="r", questions=QUESTIONS))
+    assert request.answerable and state.pending_questions == [request]
+    assert card._form.visible and not card._readonly_view.visible
+    assert queue._count.label == "1" and drawer.toggle.count == 1
+    replayed = RunState.from_events(state.events)
+    assert replayed.questions["q-1"].answerable and len(replayed.pending_questions) == 1
+
+
+def test_can_answer_shows_the_questions_read_only_to_refused_users():
+    from panel_agents import AgentChat, AgentDrawer, ApprovalQueue, QuestionCard
+
+    def only_ann(request, user):
+        return user == "ann"
+
+    state = asked_state()
+    request = state.questions["q-1"]
+    card = QuestionCard(request, state, user="bob", can_answer=only_ann)
+    assert not card.permitted and card._form is None
+    assert "not permitted to answer" in html_of(card)
+    card.pick("Region", "EU")
+    card.pick("Metrics", "Units")
+    assert not card.submit() and request.status == "pending"
+    card.user = "ann"
+    assert card.permitted and card._form.visible and not card._readonly_view.visible
+
+    queue = ApprovalQueue(state, user="bob", can_answer=only_ann)
+    assert not queue.question_cards[0].permitted
+    queue.user = "ann"
+    assert queue.question_cards[0].permitted
+
+    runner = make_runner()
+    runner.state.apply_many(asked_state().events)
+    runner.can_answer = only_ann
+    chat = AgentChat(runner=runner, user="bob")
+    question_card = chat.view_for(runner.state.tool_calls["q-1"])._question_card
+    assert question_card.can_answer is only_ann
+    drawer = AgentDrawer(runner)
+    assert drawer.can_answer is only_ann and drawer._approvals.can_answer is only_ann
+    runner.can_answer = None
+    assert chat.can_answer is None and drawer.can_answer is None
+
+
+def test_tool_call_card_keeps_its_question_card_while_pending():
+    from panel_agents import ToolCallCard
+    from panel_agents.components.question import question_factory
+
+    state = asked_state()
+    card = ToolCallCard(state.tool_calls["q-1"], state=state, question_factory=question_factory)
+    widget = card._question_card
+    widget.type_answer("Region", "Nordics")
+    card._update_question()
+    assert card._question_card is widget and widget.answers[0] == {"header": "Region", "custom_answer": "Nordics"}
+    card.question_factory = lambda request, state: question_factory(request, state, allow_custom=False)
+    assert card._question_card is not widget and not card._question_card.allow_custom

@@ -22,9 +22,17 @@ AgentChat(runner=runner).servable()
 
 The card lists each question with its options: radio buttons when one may be picked, checkboxes when the model allowed several. An "Other" field takes a typed answer instead, which the model receives in place of a label. "Send answer" stays disabled until every question has an answer; "Skip" tells the model the person declined, and it carries on with a choice of its own.
 
-The questions and options are model output, so the card shows them as plain text: Markdown and HTML in them are displayed literally. Typed answers are checked as the harness checks them, without control characters or invisible formatting and at most 2,000 characters, so a bad answer is refused in the card instead of failing the run.
+The questions and options are model output, so the card shows them as plain text: Markdown and HTML in them are displayed literally. Typed answers are refused in the card, instead of failing the run, when the harness would reject them: empty, or with control characters or invisible formatting. panel-agents also caps a typed answer at 2,000 characters, a limit of its own rather than the harness's.
 
 pydantic-ai-harness is optional. `AgentRunner` recognizes the tool by its name, `ask_user_question`, also with a prefix a `PrefixTools` capability adds, and imports the harness only while it answers a question.
+
+## Restrict who answers
+
+By default anyone who sees the card can answer. Pass `AgentRunner(agent, can_answer=...)` a `(request, user) -> bool` hook to restrict it: `RunState.answer_question` and `cancel_question` then raise `PermissionError` for other users, and `AgentChat` and `AgentDrawer` follow the runner's hook, showing those users the questions read-only. `QuestionCard`, `ApprovalQueue`, `AgentChat` and `AgentDrawer` also take a `can_answer` of their own. An `ApprovalPolicy` does not cover questions, so an app that restricts approvals should set `can_answer` too:
+
+```python
+runner = AgentRunner(agent, approval_policy=policy, can_answer=lambda request, user: user in {"alice", "bob"})
+```
 
 ## Where questions show
 
@@ -34,7 +42,7 @@ pydantic-ai-harness is optional. `AgentRunner` recognizes the tool by its name, 
 
 ## Answer from code
 
-`RunState.answer_question(tool_call_id, answers, user=None)` takes one dict per question, with its `header` and either the picked labels in `selected` or a typed `custom_answer`. `RunState.cancel_question(tool_call_id, reason=None, user=None)` declines. Both raise `ValueError` if the questions were already resolved or the answers do not fit them:
+`RunState.answer_question(tool_call_id, answers, user=None)` takes one dict per question, with its `header` and either the picked labels in `selected` or a typed `custom_answer`. `RunState.cancel_question(tool_call_id, reason=None, user=None)` declines. Both raise `ValueError` if the questions were already resolved, the run is not waiting for the person's answer, or the answers do not fit them, and `PermissionError` if `can_answer` refuses the user:
 
 ```python
 request = runner.state.pending_questions[0]
@@ -48,4 +56,6 @@ runner.state.answer_question(request.tool_call_id, [
 
 A question is a `QuestionAsked` event and its answer a `QuestionAnswered` event, so both are in recordings and replay to the same state. `RunState.questions` maps tool call ids to `QuestionRequest` objects, with the `questions`, the `status` (`pending`, `answered` or `cancelled`), the `answers`, who answered and when; `answer_for(header)` gives one question's answer. The tool call's `ToolCallState.question` points at it and its status is `awaiting_answer` while it waits. `RunState.span(run_id).questions` lists a run's questions.
 
-If the run is cancelled or fails while a question waits, the question is closed as not answered, with the run's error as its `reason`. An `AskUser` given an answerer of its own still answers its questions itself; the card then shows them read-only until the answer arrives, and records it as given by the run's answerer.
+If the run ends while a question waits, because it was cancelled or failed or the call itself failed, the question is closed as not answered, with the error as its `reason`.
+
+An `AskUser` given an answerer of its own still answers its questions itself. `AgentRunner` only answers the questions that reach it unanswered, so a question first shows read-only with `QuestionRequest.answerable` False, and only becomes answerable, counted in `pending_questions` and the badges, once it is clear that no answerer of the run's own took it. Questions the run's answerer answers stay read-only throughout and are recorded as answered by it; if the answerer fails, they are closed as not answered with its error.

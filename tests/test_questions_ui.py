@@ -61,7 +61,7 @@ def test_answer_a_question_by_choice_in_the_chat(page):
 
     card = page.locator(".question-card")
     # The question is model output, shown as plain text.
-    expect(card.get_by_text("Which region? <b>bold</b> **stars**")).to_be_visible()
+    expect(card.locator(".question-field").get_by_text("Which region? <b>bold</b> **stars**")).to_be_visible()
     expect(card.get_by_text("European Union")).to_be_visible()
     send_button = card.get_by_role("button", name="Send answer")
     expect(send_button).to_be_disabled()
@@ -127,3 +127,22 @@ def test_the_approval_queue_lists_questions_with_approvals(page):
     assert (state.questions["q-1"].answer_for("Name"), state.questions["q-1"].user) == (["Sales Q3"], "ann")
     expect(page.locator(".question-card")).to_have_count(0)
     expect(page.locator(".MuiChip-label").filter(has_text="1")).to_be_visible()
+
+
+def test_a_refused_user_sees_the_question_read_only_in_the_chat(page):
+    runner = asking_runner()
+    runner.can_answer = lambda request, user: user == "ann"
+    chat = AgentChat(runner=runner, placeholder="Ask the agent…")
+    serve_component(page, chat)
+    send(page, "Build the report")
+
+    card = page.locator(".question-card")
+    expect(card.get_by_text("You are not permitted to answer these questions.")).to_be_visible()
+    expect(card.get_by_text("Which region? <b>bold</b> **stars**")).to_be_visible()
+    expect(card.get_by_role("button", name="Send answer")).to_have_count(0)
+    expect(card.get_by_role("radio")).to_have_count(0)
+    assert runner.state.questions["q-1"].status == "pending"
+
+    runner.state.answer_question("q-1", [{"header": "Region", "selected": ["EU"]}], user="ann")
+    wait_until(lambda: runner.state.runs and not runner.running, page)
+    expect(card.locator(".question-answer")).to_have_text("EU")
