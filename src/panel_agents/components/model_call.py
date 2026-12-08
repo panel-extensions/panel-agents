@@ -63,6 +63,7 @@ USAGE_CSS = """
   font-size: 0.75rem; line-height: 1.5; font-variant-numeric: tabular-nums;
   color: var(--mui-palette-text-secondary, rgba(127, 127, 127, 0.9));
 }
+.usage.guardrails { color: var(--mui-palette-warning-main, #ed6c02); }
 """
 
 

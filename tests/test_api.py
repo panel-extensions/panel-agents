@@ -10,7 +10,7 @@ PUBLIC = {
     "panel_agents": [
         "Action", "ActionRegistry", "AgentChat", "AgentDrawer", "ApprovalCard", "ApprovalPolicy", "ApprovalQueue",
         "ApprovalRequest", "ApprovalRule", "Artifact", "ArtifactAction", "ArtifactCell", "ArtifactPane", "ArtifactStore", "ArtifactVersion", "ArtifactView",
-        "AuditLog", "HistoryRecorder", "Mention", "MessageState", "ModelCallCard", "ModelCallState", "ModelChoice", "ModelPicker", "Recorder", "RunInfo", "RunSpan", "RunState",
+        "AuditLog", "GuardrailLog", "HistoryRecorder", "Mention", "MessageState", "ModelCallCard", "ModelCallState", "ModelChoice", "ModelPicker", "Recorder", "RunInfo", "RunSpan", "RunState",
         "RunTrace", "SchemaForm", "SpanError", "SpanView", "ToolCallCard", "ToolCallState", "current_run_id", "current_tool_call_id", "dump_events", "events",
         "load_events", "load_history", "load_state", "register_diff", "register_renderer",
     ],
@@ -23,7 +23,7 @@ PUBLIC = {
     "panel_agents.audit": ["AuditLog"],
     "panel_agents.context": ["current_run_id", "current_tool_call_id"],
     "panel_agents.components": [
-        "AgentChat", "AgentDrawer", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell", "ArtifactPane", "ArtifactView", "Mention", "ModelCallCard",
+        "AgentChat", "AgentDrawer", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell", "ArtifactPane", "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard",
         "ModelChoice", "ModelPicker",
         "RunTrace", "SchemaForm", "SpanView", "ToolCallCard", "approval_factory", "register_renderer", "render",
     ],
@@ -43,7 +43,7 @@ PUBLIC = {
     "panel_agents.adapters.pydantic_ai": [
         "ActionToolset", "AgentRunner", "Cassette", "CassetteError", "Divergence", "ModelRequestSummary",
         "ModelTraceRecorder", "RecordedFailure", "artifact_return", "fingerprint", "load_messages", "load_model_calls",
-        "merge_model_calls", "publish_artifact", "use_cassette",
+        "merge_model_calls", "publish_artifact", "report_guardrail", "use_cassette",
     ],
     "panel_agents.adapters.cassette": [
         "CASSETTE_MODE_ENV", "Cassette", "CassetteError", "Divergence", "RecordedFailure", "use_cassette",

@@ -79,6 +79,9 @@ class ApprovalRequest(param.Parameterized):
 
     description = param.String(default=None, allow_None=True)
 
+    flagged = param.String(default=None, allow_None=True, doc="""
+        Why the call needs approval, when a guardrail flagged it.""")
+
     status = param.Selector(default="pending", objects=["pending", "approved", "denied"])
 
     final_args = param.Dict(default=None, allow_None=True, doc="Arguments after user edits, if approved.")
@@ -1002,7 +1005,7 @@ class RunState(param.Parameterized):
             tool_call_id=event.tool_call_id, tool_name=event.tool_name, args=dict(event.args),
             schema=event.schema, description=event.description,
             requested_at=event.timestamp, run_id=event.run_id,
-            labels=dict(event.labels) if event.labels else None,
+            labels=dict(event.labels) if event.labels else None, flagged=event.reason,
         )
         self.approvals = {**self.approvals, event.tool_call_id: request}
         self.pending_approvals = [*self.pending_approvals, request]

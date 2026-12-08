@@ -4,6 +4,7 @@ from .artifact_cell import ArtifactAction, ArtifactCell
 from .artifacts import ArtifactPane, ArtifactView
 from .chat import AgentChat, Mention
 from .drawer import AgentDrawer
+from .guardrail import GuardrailLog
 from .model_call import ModelCallCard
 from .model_picker import ModelChoice, ModelPicker
 from .renderers import register_renderer, render
@@ -20,6 +21,7 @@ __all__ = [
     "ArtifactCell",
     "ArtifactPane",
     "ArtifactView",
+    "GuardrailLog",
     "Mention",
     "ModelCallCard",
     "ModelChoice",

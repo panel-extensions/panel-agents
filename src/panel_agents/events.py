@@ -262,6 +262,8 @@ class ApprovalRequested(Event):
     schema: dict[str, Any] | None = None
     description: str | None = None
     labels: dict[str, str] | None = None
+    reason: str | None = None
+    """Why the call needs approval, when a guardrail rather than the policy asked for it."""
 
 
 @dataclass(kw_only=True)
@@ -327,6 +329,11 @@ class GuardrailFired(Event):
     severity: Literal["info", "warning", "block"] = "warning"
     tool_call_id: str | None = None
     message_id: str | None = None
+    stage: Literal["input", "output", "tool_args", "tool_result"] | None = None
+    """What the guardrail checked: the prompt, the output, or a tool call's arguments or result."""
+    action: Literal["block", "raise", "retry", "replace", "approve"] | None = None
+    """What it did. ``raise`` ended the run; ``replace`` changed the value, e.g. redacted it."""
+    tool_name: str | None = None
 
 
 _KIT_EVENTS = (

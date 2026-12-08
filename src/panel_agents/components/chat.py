@@ -26,6 +26,7 @@ from ._mentions import MentionChips
 from .approval import ApprovalCard
 from .approval import approval_factory as default_approval_factory
 from .artifact_cell import ArtifactAction, ArtifactCell
+from .guardrail import guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
 from .tool_call import ToolCallCard, _format_duration
@@ -180,6 +181,11 @@ class AgentChat(Viewer):
     show_usage = param.Boolean(default=True, doc="""
         Whether a finished run's model requests, tokens, cost and wall
         time are shown in a line under its last message.""")
+
+    show_guardrails = param.Boolean(default=True, doc="""
+        Whether the guardrails that fired during a finished run are
+        summarized under its last message, e.g. "1 guardrail fired:
+        Redacted · Tool result".""")
 
     on_show_run = param.Callable(default=None, allow_None=True, doc="""
         Called with a run id when a person asks how a finished run's
@@ -707,7 +713,7 @@ class AgentChat(Viewer):
         """A compact message from ``user`` showing ``object``, styled like the chat's step rows."""
         return pmui.ChatMessage(object, **self._message_params(user, None, compact=True, **params))
 
-    @param.depends("group_tool_calls", "show_model_calls", "show_usage", "on_show_run", watch=True)
+    @param.depends("group_tool_calls", "show_model_calls", "show_usage", "show_guardrails", "on_show_run", watch=True)
     def _regroup(self, *_, new=(), tail_from=None):
         """Fold runs of two or more untroubled tool and model calls of one run into a step group."""
         wanted = {id(run[0]): run for run in self.fold_steps(self._rendered) if run}
@@ -879,7 +885,7 @@ class AgentChat(Viewer):
     def _watch_runs(self, *_):
         for run_id, run in self.state.runs.items():
             if run_id not in self._run_watchers:
-                self._run_watchers[run_id] = (run, run.param.watch(self._regroup, ["status", "usage"]))
+                self._run_watchers[run_id] = (run, run.param.watch(self._regroup, ["status", "usage", "guardrails"]))
         for run_id in [r for r in self._run_watchers if r not in self.state.runs]:
             run, watcher = self._run_watchers.pop(run_id)
             run.param.unwatch(watcher)
@@ -967,7 +973,7 @@ class AgentChat(Viewer):
         for run_id, run in self.state.runs.items():
             if run.status == "running" or run.parent_run_id is not None:
                 continue
-            if (self.show_usage and run.usage) or linked:
+            if (self.show_usage and run.usage) or (self.show_guardrails and run.guardrails) or linked:
                 if (message := self._last_shown(run_id)) is not None:
                     wanted[run_id] = message
         for run_id, message in list(self._footers.items()):
@@ -986,6 +992,9 @@ class AgentChat(Viewer):
             f'<div class="usage" title="{escape(usage_tooltip(run), quote=True)}">{escape(usage_summary(run))}</div>'
             if self.show_usage and run.usage else ""
         )
+        guarded = guardrail_summary(run.guardrails) if self.show_guardrails else ""
+        if guarded:
+            footer += f'<div class="usage guardrails">{escape(guarded)}</div>'
         row = self._usage_rows.get(run_id)
         if row is not None and row._usage == (footer, linked):
             return row
