@@ -29,6 +29,8 @@ from .artifact_cell import ArtifactAction, ArtifactCell
 from .guardrail import guardrail_severity, guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
+from .question import QuestionCard
+from .question import question_factory as default_question_factory
 from .tool_call import ToolCallCard, _format_duration
 
 _Step = ToolCallState | ModelCallState
@@ -129,10 +131,20 @@ class AgentChat(Viewer):
         pending approvals inside tool call cards. Defaults to the
         ApprovalCard factory; set to None to show a placeholder.""")
 
+    question_factory = param.Callable(default=None, doc="""
+        Callable ``(QuestionRequest, RunState) -> Viewable`` rendering the
+        questions the agent asks inside their tool call cards. Defaults to
+        the QuestionCard factory; set to None to show them read-only.""")
+
     can_approve = param.Callable(default=None, allow_None=True, doc="""
         Permission hook ``(request, user) -> bool`` set on the approval
         cards the default factory creates. Defaults to the runner's
         ``approval_policy.can_approve`` when it has one.""")
+
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook ``(request, user) -> bool`` set on the question
+        cards the default factory creates; refused users see the questions
+        read-only. Defaults to the runner's ``can_answer``.""")
 
     user = param.String(default="User", doc="Name shown for user messages.")
 
@@ -264,6 +276,7 @@ class AgentChat(Viewer):
 
     def __init__(self, state: RunState | None = None, **params):
         params.setdefault("approval_factory", default_approval_factory)
+        params.setdefault("question_factory", default_question_factory)
         if state is not None:
             params["state"] = state
         elif params.get("runner") is not None and "state" not in params:
@@ -272,9 +285,14 @@ class AgentChat(Viewer):
         follow_policy = "can_approve" not in params and isinstance(runner, param.Parameterized) and "approval_policy" in runner.param
         if follow_policy and runner.approval_policy is not None:
             params["can_approve"] = runner.approval_policy.can_approve
+        follow_answer = "can_answer" not in params and isinstance(runner, param.Parameterized) and "can_answer" in runner.param
+        if follow_answer:
+            params["can_answer"] = runner.can_answer
         super().__init__(**params)
         if follow_policy:
             runner.param.watch(lambda e: setattr(self, "can_approve", e.new.can_approve if e.new is not None else None), "approval_policy")
+        if follow_answer:
+            runner.param.watch(lambda e: setattr(self, "can_answer", e.new), "can_answer")
         feed_params = {
             "sizing_mode": "stretch_both", "show_activity_dot": False, "min_height": 300,
             **self.feed_params,
@@ -578,10 +596,11 @@ class AgentChat(Viewer):
             self._built_models[id(item)] = item
         else:
             card = ToolCallCard(
-                item, state=self.state, approval_factory=self._approval_factory(),
+                item, state=self.state, approval_factory=self._approval_factory(), question_factory=self._question_factory(),
                 label=self.tool_labels.get(item.tool_name), show_artifact=self._chip_shown,
             )
             self._watch(self, lambda e, c=card: setattr(c, "approval_factory", self._approval_factory()), ["approval_factory", "can_approve"])
+            self._watch(self, lambda e, c=card: setattr(c, "question_factory", self._question_factory()), ["question_factory", "can_answer"])
             self._watch(self, lambda e, c=card, i=item: setattr(c, "label", self.tool_labels.get(i.tool_name)), "tool_labels")
         self._views[id(item)] = card
         message = pmui.ChatMessage(card, **params)
@@ -659,6 +678,9 @@ class AgentChat(Viewer):
         if item.status != "success":
             return False
         if item.approval is not None and item.approval.status != "approved":
+            return False
+        # A question and its answer are part of the conversation.
+        if item.question is not None:
             return False
         # A call is shown for its artifacts' chips; artifacts shown inline as cells need none.
         return not any(self._chip_shown(a) for a, _ in self.state.artifacts.published_by(item.tool_call_id))
@@ -1034,6 +1056,18 @@ class AgentChat(Viewer):
             if group is not None and group.message.visible:
                 return group.message
         return None
+
+    def _question_factory(self):
+        factory, can_answer = (None if self.readonly else self.question_factory), self.can_answer
+        if factory is None or can_answer is None:
+            return factory
+
+        def build(request, state):
+            view = factory(request, state)
+            if isinstance(view, QuestionCard) and view.can_answer is None:
+                view.can_answer = can_answer
+            return view
+        return build
 
     def _approval_factory(self):
         factory, can_approve = self.approval_factory, self.can_approve

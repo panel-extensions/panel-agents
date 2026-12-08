@@ -12,6 +12,7 @@ import copy
 import inspect
 import threading
 import time
+import unicodedata
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -105,6 +106,111 @@ class ApprovalRequest(param.Parameterized):
         return self.final_args is not None and self.final_args != self.args
 
 
+_MAX_ANSWER_LENGTH = 2000
+
+
+def _check_text(text: str, what: str) -> str:
+    # The asking tool rejects control and invisible formatting characters; a typed tab or CRLF is not worth failing over.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ").strip()
+    if not text:
+        raise ValueError(f"The {what} is empty.")
+    if len(text) > _MAX_ANSWER_LENGTH:
+        raise ValueError(f"The {what} is longer than {_MAX_ANSWER_LENGTH} characters.")
+    if not all(c.isprintable() or c == "\n" or unicodedata.category(c) == "Zs" for c in text):
+        raise ValueError(f"The {what} contains control characters or invisible formatting.")
+    return text
+
+
+class QuestionRequest(param.Parameterized):
+    """
+    Clarifying questions the agent put to the person, answered through
+    ``RunState.answer_question`` or declined through ``RunState.cancel_question``.
+    """
+
+    tool_call_id = param.String(constant=True)
+
+    tool_name = param.String(default=None, allow_None=True, constant=True)
+
+    request_id = param.String(default=None, allow_None=True, constant=True)
+
+    questions = param.List(default=[], doc="""
+        Each a dict with a ``header``, the ``question`` text, ``options``
+        (dicts with a ``label`` and an optional ``description``) and
+        ``multi_select``. Model output: show it as plain text.""")
+
+    status = param.Selector(default="pending", objects=["pending", "answered", "cancelled"])
+
+    answerable = param.Boolean(default=True, doc="""
+        Whether the run waits for the person's answer. False for questions an
+        answerer of the run's own answers, which the UI shows read-only.""")
+
+    answers = param.List(default=[], doc="""
+        One dict per question once answered: its ``header`` with the picked
+        labels in ``selected`` or a typed ``custom_answer``.""")
+
+    reason = param.String(default=None, allow_None=True, doc="Why the questions went unanswered, if they did.")
+
+    user = param.String(default=None, allow_None=True)
+
+    actor = param.String(default=None, allow_None=True, doc="""
+        Who answered when no person did through the UI, e.g. ``"answerer"``.""")
+
+    requested_at = param.Number(default=None, allow_None=True)
+
+    resolved_at = param.Number(default=None, allow_None=True)
+
+    run_id = param.String(default=None, allow_None=True)
+
+    def answer_for(self, header: str) -> list[str]:
+        """The picked labels or typed answer for the question ``header``, empty while unanswered."""
+        for answer in self.answers:
+            if answer.get("header") == header:
+                custom = answer.get("custom_answer")
+                return [custom] if custom is not None else list(answer.get("selected") or [])
+        return []
+
+    def check(self, answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """
+        ``answers`` normalized to one dict per question, in question order,
+        or ``ValueError`` saying what does not fit the questions.
+        """
+        by_header = {}
+        for answer in answers:
+            header = answer.get("header")
+            if header in by_header:
+                raise ValueError(f"The question {header!r} is answered twice.")
+            by_header[header] = answer
+        checked = []
+        for question in self.questions:
+            header = question.get("header")
+            title = question.get("header") or question.get("question") or "question"
+            answer = by_header.pop(header, None)
+            if answer is None:
+                raise ValueError(f"Answer {title!r} first.")
+            custom = answer.get("custom_answer")
+            selected = list(answer.get("selected") or [])
+            options = [o.get("label") for o in question.get("options") or []]
+            if custom is not None:
+                if selected:
+                    raise ValueError(f"Pick options or type an answer for {title!r}, not both.")
+                checked.append({"header": header, "selected": [], "custom_answer": _check_text(str(custom), "answer")})
+                continue
+            if not options:
+                raise ValueError(f"Type an answer for {title!r}.")
+            if not selected:
+                raise ValueError(f"Answer {title!r} first.")
+            if unknown := [s for s in selected if s not in options]:
+                raise ValueError(f"{title!r} offers no option {unknown[0]!r}.")
+            if len(set(selected)) != len(selected):
+                raise ValueError(f"An option of {title!r} is picked twice.")
+            if len(selected) > 1 and not question.get("multi_select"):
+                raise ValueError(f"Pick one option for {title!r}.")
+            checked.append({"header": header, "selected": selected, "custom_answer": None})
+        if by_header:
+            raise ValueError(f"There is no question {next(iter(by_header))!r}.")
+        return checked
+
+
 class ToolCallState(param.Parameterized):
 
     tool_call_id = param.String(constant=True)
@@ -113,10 +219,11 @@ class ToolCallState(param.Parameterized):
 
     status = param.Selector(
         default="pending",
-        objects=["pending", "awaiting_approval", "running", "success", "failed", "denied", "not_run"],
+        objects=["pending", "awaiting_approval", "awaiting_answer", "running", "success", "failed", "denied", "not_run"],
         doc="""
         pending: arguments are still streaming.
         awaiting_approval: the call is blocked on a human decision.
+        awaiting_answer: the call asked the person questions and waits for the answers.
         running: arguments are complete and the tool is executing.
         success / failed: the tool returned or raised.
         denied: a human rejected the call.
@@ -132,6 +239,8 @@ class ToolCallState(param.Parameterized):
     error = param.String(default=None, allow_None=True)
 
     approval = param.ClassSelector(class_=ApprovalRequest, default=None, allow_None=True)
+
+    question = param.ClassSelector(class_=QuestionRequest, default=None, allow_None=True)
 
     started_at = param.Number(default=None, allow_None=True)
 
@@ -358,6 +467,8 @@ class RunSpan(_UsageTotals):
     tool_calls: tuple[ToolCallState, ...]
     published: tuple[tuple[Artifact, ArtifactVersion], ...]
     errors: tuple[SpanError, ...]
+    questions: tuple[QuestionRequest, ...] = ()
+    """The questions the run put to the person, with their answers."""
 
     @property
     def run_id(self) -> str:
@@ -440,6 +551,10 @@ class RunState(param.Parameterized):
 
     pending_approvals = param.List(default=[], item_type=ApprovalRequest)
 
+    questions = param.Dict(default={}, doc="Mapping of tool call id to QuestionRequest.")
+
+    pending_questions = param.List(default=[], item_type=QuestionRequest)
+
     agent_state = param.Dict(default={}, doc="Shared state synchronized with the agent.")
 
     artifacts = param.ClassSelector(class_=ArtifactStore)
@@ -467,6 +582,7 @@ class RunState(param.Parameterized):
         self._last_flush = 0.0
         # Set by an adapter enforcing an approval policy: (request, user, args, approved) -> refusal message or None.
         self._decision_check: Callable[[ApprovalRequest, str | None, dict[str, Any] | None, bool], str | None] | None = None
+        self._answer_check: Callable[[QuestionRequest, str | None], str | None] | None = None
         self._decision_lock = threading.Lock()
         # Per run, the last item before the response now streaming: where a Usage event without a ModelRequestStarted places its call.
         self._response_marks: dict[str | None, Any] = {}
@@ -511,7 +627,7 @@ class RunState(param.Parameterized):
         self.artifacts = ArtifactStore()
         self.param.update(
             items=[], messages={}, tool_calls={}, model_calls={}, runs={}, approvals={},
-            pending_approvals=[], agent_state={}, running=False,
+            pending_approvals=[], questions={}, pending_questions=[], agent_state={}, running=False,
         )
 
     def apply_many(self, events: Iterable[ev.Event], notify: bool = True):
@@ -596,6 +712,45 @@ class RunState(param.Parameterized):
                 tool_call_id=tool_call_id, approved=approved, args=args,
                 reason=reason, user=user, run_id=request.run_id,
             ))
+
+    def answer_question(self, tool_call_id: str, answers: list[dict[str, Any]], user: str | None = None):
+        """
+        Answer the pending questions of ``tool_call_id``: one dict per
+        question with its ``header`` and either the picked option labels in
+        ``selected`` or a typed answer in ``custom_answer``.
+
+        Raises ``ValueError`` if the questions were already answered or
+        declined, the run does not wait for the person's answer, or the
+        answers do not fit them, and ``PermissionError`` if the runner's
+        ``can_answer`` hook does not allow ``user`` to answer.
+        """
+        with self._decision_lock:
+            request = self._answerable(tool_call_id, user)
+            self.apply(ev.QuestionAnswered(
+                tool_call_id=tool_call_id, answers=request.check(answers), user=user, run_id=request.run_id,
+            ))
+
+    def cancel_question(self, tool_call_id: str, reason: str | None = None, user: str | None = None):
+        """
+        Decline to answer the pending questions of ``tool_call_id``; the
+        agent is told the person declined. Raises as ``answer_question`` does.
+        """
+        with self._decision_lock:
+            request = self._answerable(tool_call_id, user)
+            self.apply(ev.QuestionAnswered(
+                tool_call_id=tool_call_id, cancelled=True, reason=reason, user=user, run_id=request.run_id,
+            ))
+
+    def _answerable(self, tool_call_id: str, user: str | None) -> QuestionRequest:
+        request = self.questions[tool_call_id]
+        if request.status != "pending":
+            raise ValueError(f"The questions of {tool_call_id!r} were already {request.status}.")
+        if not request.answerable:
+            raise ValueError(f"The run does not wait for an answer to {tool_call_id!r}; an answerer of its own answers it.")
+        check = self._answer_check
+        if check is not None and (refusal := check(request, user)):
+            raise PermissionError(refusal)
+        return request
 
     def publish_artifact(
         self,
@@ -874,6 +1029,7 @@ class RunState(param.Parameterized):
             run=run, runs=runs, question=question, steps=tuple(_nest_steps(items)),
             messages=tuple(i for i in items if isinstance(i, MessageState) and i.role == "assistant" and i.kind == "text"),
             model_calls=model_calls, tool_calls=tool_calls, published=tuple(published), errors=errors,
+            questions=tuple(c.question for c in tool_calls if c.question is not None),
         )
 
     # Event handlers
@@ -972,6 +1128,9 @@ class RunState(param.Parameterized):
         call = self.tool_calls.get(event.tool_call_id)
         if call is None:
             return
+        if call.question is not None and call.question.status == "pending":
+            # Something other than this state answered, e.g. an AskUser answerer of the run's own, or the call failed.
+            self._close_question(call.question, event)
         if event.is_error:
             call.param.update(status="failed", error=str(event.content), result=event.content, ended_at=event.timestamp)
         else:
@@ -1040,6 +1199,76 @@ class RunState(param.Parameterized):
                 call.param.update(status="running", args=event.args if event.args is not None else call.args)
             else:
                 call.param.update(status="denied", error=event.reason, ended_at=event.timestamp)
+
+    def _on_question_asked(self, event: ev.QuestionAsked):
+        if (request := self.questions.get(event.tool_call_id)) is not None:
+            # The adapter asks again once the call reaches the person rather than an answerer of the run's own.
+            if event.answerable and not request.answerable and request.status == "pending":
+                request.answerable = True
+                self.pending_questions = [*self.pending_questions, request]
+            return
+        request = QuestionRequest(
+            tool_call_id=event.tool_call_id, tool_name=event.tool_name, request_id=event.request_id,
+            questions=[dict(q) for q in event.questions], requested_at=event.timestamp, run_id=event.run_id,
+            answerable=event.answerable,
+        )
+        self.questions = {**self.questions, event.tool_call_id: request}
+        if request.answerable:
+            self.pending_questions = [*self.pending_questions, request]
+        call = self.tool_calls.get(event.tool_call_id)
+        if call is None:
+            call = ToolCallState(
+                tool_call_id=event.tool_call_id, tool_name=event.tool_name or "", run_id=event.run_id,
+                started_at=event.timestamp,
+            )
+            self.tool_calls = {**self.tool_calls, event.tool_call_id: call}
+            self._add_item(call)
+        call.param.update(status="awaiting_answer", question=request)
+
+    def _on_question_answered(self, event: ev.QuestionAnswered):
+        request = self.questions.get(event.tool_call_id)
+        # Answered once; later answers and ones that do not fit stay in the event log but change nothing.
+        if request is None or request.status != "pending":
+            return
+        answers = []
+        if not event.cancelled:
+            try:
+                answers = request.check(event.answers)
+            except ValueError:
+                return
+        request._answer = event
+        request.param.update(
+            status="cancelled" if event.cancelled else "answered", answers=answers, reason=event.reason,
+            user=event.user, actor=event.actor, resolved_at=event.timestamp,
+        )
+        self.pending_questions = [r for r in self.pending_questions if r is not request]
+        call = self.tool_calls.get(event.tool_call_id)
+        if call is not None and call.status == "awaiting_answer":
+            call.status = "running"
+
+    def _close_question(self, request: QuestionRequest, result: ev.ToolCallResult):
+        content = result.content
+        answers = []
+        actor = "run" if request.answerable else "answerer"
+        if result.is_error:
+            request.param.update(status="cancelled", actor=actor, reason=str(content), resolved_at=result.timestamp)
+            self.pending_questions = [r for r in self.pending_questions if r is not request]
+            return
+        # Best effort from the tool's result, for display: a typed answer equal to an option label reads as picked,
+        # and a several-item answer that is not all labels reads as one typed answer.
+        if isinstance(content, dict):
+            options = {q.get("header"): {o.get("label") for o in q.get("options") or []} for q in request.questions}
+            for header, values in content.items():
+                values = list(values) if isinstance(values, (list, tuple)) else [values]
+                if all(v in options.get(header, ()) for v in values):
+                    answers.append({"header": header, "selected": values, "custom_answer": None})
+                else:
+                    answers.append({"header": header, "selected": [], "custom_answer": " ".join(map(str, values))})
+        request.param.update(
+            status="answered" if answers else "cancelled", answers=answers, actor=actor,
+            reason=None if answers else (content if isinstance(content, str) else None), resolved_at=result.timestamp,
+        )
+        self.pending_questions = [r for r in self.pending_questions if r is not request]
 
     def _on_model_request_started(self, event: ev.ModelRequestStarted):
         if event.request_id in self.model_calls:
@@ -1150,6 +1379,7 @@ __all__ = [
     "ApprovalRequest",
     "MessageState",
     "ModelCallState",
+    "QuestionRequest",
     "RunInfo",
     "RunSpan",
     "RunState",

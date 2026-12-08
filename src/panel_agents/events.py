@@ -278,6 +278,43 @@ class ApprovalResolved(Event):
 
 
 @dataclass(kw_only=True)
+class QuestionAsked(Event):
+    """
+    The agent asked the person one or more clarifying questions and waits
+    for the answers, e.g. through pydantic-ai-harness's ``AskUser``.
+    """
+
+    type: ClassVar[str] = "QUESTION_ASKED"
+    tool_call_id: str
+    tool_name: str | None = None
+    request_id: str | None = None
+    questions: list[dict[str, Any]] = field(default_factory=list)
+    """Each with a ``header`` the answer is keyed by, the ``question`` text,
+    ``options`` (dicts with a ``label`` and an optional ``description``) and
+    ``multi_select``. A question without options takes a free-text answer."""
+    answerable: bool = True
+    """Whether the run waits for the person's answer. False while it is
+    unknown, e.g. when an answerer of the run's own may answer instead; a
+    later ``QuestionAsked`` for the same call can make it answerable."""
+
+
+@dataclass(kw_only=True)
+class QuestionAnswered(Event):
+    type: ClassVar[str] = "QUESTION_ANSWERED"
+    tool_call_id: str
+    answers: list[dict[str, Any]] = field(default_factory=list)
+    """One per question: its ``header`` with the picked option labels in
+    ``selected``, or a typed answer in ``custom_answer`` instead."""
+    cancelled: bool = False
+    """Whether the questions went unanswered: the person declined or the run ended first."""
+    reason: str | None = None
+    user: str | None = None
+    actor: str | None = None
+    """Who answered when no person did through the UI, e.g. ``"answerer"`` for a
+    run's own answerer or ``"run"`` when the run ended while waiting."""
+
+
+@dataclass(kw_only=True)
 class ModelRequestStarted(Event):
     """
     A request to the model began. Its ``Usage`` event, with the same
@@ -337,7 +374,8 @@ class GuardrailFired(Event):
 
 
 _KIT_EVENTS = (
-    ArtifactPublished, ArtifactApplied, ArtifactVersionsDropped, ApprovalRequested, ApprovalResolved, ModelRequestStarted, Usage, GuardrailFired,
+    ArtifactPublished, ArtifactApplied, ArtifactVersionsDropped, ApprovalRequested, ApprovalResolved, QuestionAsked, QuestionAnswered,
+    ModelRequestStarted, Usage, GuardrailFired,
 )
 
 __all__ = [name for name, obj in list(globals().items()) if isinstance(obj, type) and issubclass(obj, Event)]

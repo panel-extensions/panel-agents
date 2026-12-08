@@ -7,6 +7,7 @@ from .drawer import AgentDrawer
 from .guardrail import GuardrailLog
 from .model_call import ModelCallCard
 from .model_picker import ModelChoice, ModelPicker
+from .question import QuestionCard, question_factory
 from .renderers import register_renderer, render
 from .span import SpanView
 from .tool_call import ToolCallCard
@@ -26,11 +27,13 @@ __all__ = [
     "ModelCallCard",
     "ModelChoice",
     "ModelPicker",
+    "QuestionCard",
     "RunTrace",
     "SchemaForm",
     "SpanView",
     "ToolCallCard",
     "approval_factory",
+    "question_factory",
     "register_renderer",
     "render",
 ]

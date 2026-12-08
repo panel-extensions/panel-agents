@@ -17,14 +17,16 @@ from panel.viewable import Viewer
 
 from .._labels import _lower, approval_labels
 from ..security import _escape_markdown
-from ..state import ApprovalRequest, RunState, ToolCallState
+from ..state import ApprovalRequest, QuestionRequest, RunState, ToolCallState
 from .approval import ApprovalCard
+from .question import QuestionCard
 from .renderers import _code_fence, _dump_json, _output_markdown, output_format, render_output
 
 # ChatStep only knows four statuses; the extra ones are conveyed by a badge.
 _STEP_STATUS = {
     "pending": "pending",
     "awaiting_approval": "pending",
+    "awaiting_answer": "pending",
     "running": "running",
     "success": "success",
     "failed": "failed",
@@ -34,12 +36,13 @@ _STEP_STATUS = {
 
 _STATUS_BADGES = {
     "awaiting_approval": ("Needs approval", "warning"),
+    "awaiting_answer": ("Needs answer", "warning"),
     "failed": ("Failed", "error"),
     "denied": ("Denied", "error"),
     "not_run": ("Not run", "neutral"),
 }
 
-_EXPAND_ON = ("failed", "awaiting_approval")
+_EXPAND_ON = ("failed", "awaiting_approval", "awaiting_answer")
 
 _ARTIFACT_ICONS = {
     "table": "table_chart",
@@ -213,6 +216,11 @@ class ToolCallCard(Viewer):
         widget shown while the call awaits approval. When None a short
         notice is shown instead.""")
 
+    question_factory = param.Callable(default=None, doc="""
+        Callable ``(QuestionRequest, RunState) -> Viewable`` producing the
+        widget answering the questions the call asked. When None the
+        questions are shown read-only until answered elsewhere.""")
+
     show_artifact = param.Callable(default=None, allow_None=True, doc="""
         Predicate ``(artifact) -> bool`` choosing which published artifacts
         get a chip, e.g. leaving out those a feed shows inline already.
@@ -267,15 +275,19 @@ class ToolCallCard(Viewer):
             self._error_text, severity="error", variant="outlined", sizing_mode="stretch_width", visible=False, margin=(6, 0, 0, 0),
         )
         self._approval = pn.Column(sizing_mode="stretch_width", margin=0, visible=False)
+        self._question = pn.Column(sizing_mode="stretch_width", margin=0, visible=False)
         self._artifacts = pmui.Row(sizing_mode="stretch_width", margin=(5, 0), visible=False)
         self._step = pmui.ChatStep(
-            self._tool_section, self._approval, self._args_section, self._result_section, self._error, self._artifacts,
+            self._tool_section, self._approval, self._question, self._args_section, self._result_section, self._error, self._artifacts,
             status=_STEP_STATUS[self.call.status], collapsed=self.collapsed, collapsed_on_success=False,
             sizing_mode="stretch_width", margin=(4, 0), css_classes=["tool-call-card"],
         )
         self._step.header.objects = [self._header]
         self._step.param.watch(lambda e: setattr(self, "collapsed", e.new), "collapsed")
         self._approval_watcher = None
+        self._question_watcher = None
+        self._question_card: Any = None
+        self._question_factory_used: Callable | None = None
         self._rendered_result = None
         self._deferred = False
         self._unwatch_artifacts: Callable[[], None] | None = None
@@ -284,11 +296,12 @@ class ToolCallCard(Viewer):
         self._chips: dict[str, pmui.Chip] = {}
 
         self._call_watchers = [
-            self.call.param.watch(self._update_header, ["tool_name", "args", "status", "ended_at", "approval"]),
+            self.call.param.watch(self._update_header, ["tool_name", "args", "status", "ended_at", "approval", "question"]),
             self.call.param.watch(self._update_args, ["args", "args_text"]),
             self.call.param.watch(self._update_status, "status"),
             self.call.param.watch(self._update_result, ["result", "error", "status"]),
             self.call.param.watch(self._watch_approval, "approval"),
+            self.call.param.watch(self._watch_question, "question"),
         ]
         if self.state is not None:
             self._state_watcher = self.state.param.watch(self._watch_artifacts, "artifacts")
@@ -298,6 +311,7 @@ class ToolCallCard(Viewer):
         self._update_args()
         self._update_result()
         self._watch_approval()
+        self._watch_question()
         if self.call.status in _EXPAND_ON:
             self.collapsed = False
 
@@ -318,6 +332,10 @@ class ToolCallCard(Viewer):
     @param.depends("approval_factory", watch=True)
     def _refresh_approval(self):
         self._update_approval()
+
+    @param.depends("question_factory", watch=True)
+    def _refresh_question(self):
+        self._update_question()
 
     def resolved_label(self) -> str | None:
         """The label of the call, or None when there is none or it could not be made."""
@@ -343,6 +361,8 @@ class ToolCallCard(Viewer):
         else:
             parts = [f'<span class="tc-name">{name}</span>']
             preview = "" if self.redacted else _args_preview(call.args)
+            if call.question is not None and not self.redacted:
+                preview = " · ".join(q.get("question") or q.get("header") or "" for q in call.question.questions)
             parts.append(f'<span class="tc-preview" title="{escape(preview)}">{escape(preview)}</span>')
         self._tool_section.visible = label is not None
         meta = []
@@ -367,8 +387,8 @@ class ToolCallCard(Viewer):
         text = "" if self.redacted else _format_args(self.call.args, self.call.args_text)
         if text:
             self._args.object = text
-        # A pending approval card already lists the arguments, editable.
-        self._args_section.visible = bool(text) and not self._awaiting_approval()
+        # A pending approval card already lists the arguments, editable, and a question card the questions.
+        self._args_section.visible = bool(text) and not self._awaiting_approval() and self.call.question is None
 
     def _awaiting_approval(self) -> bool:
         request = self.call.approval
@@ -400,7 +420,8 @@ class ToolCallCard(Viewer):
             self._show_result(None)
             return
         self._error.visible = False
-        self._show_result(None if self.redacted else call.result)
+        # The question card shows the answers the call returned.
+        self._show_result(None if self.redacted or call.question is not None else call.result)
 
     def _show_result(self, result):
         if result is not None and result is self._rendered_result and self._result.objects:
@@ -454,6 +475,43 @@ class ToolCallCard(Viewer):
             )
         self._approval.param.update(objects=[widget], visible=True)
 
+    def _watch_question(self, *_):
+        if self._question_watcher is not None:
+            self._question_watcher[0].param.unwatch(self._question_watcher[1])
+            self._question_watcher = None
+        request = self.call.question
+        if request is not None:
+            self._question_watcher = (request, request.param.watch(self._update_question, "status"))
+        self._update_args()
+        self._update_result()
+        self._update_question()
+
+    def _update_question(self, *_):
+        request: QuestionRequest | None = self.call.question
+        if request is None:
+            self._question.param.update(objects=[], visible=False)
+            return
+        factory = None if self.redacted else self.question_factory
+        current = self._question_card
+        if current is not None and getattr(current, "request", None) is request and (
+            request.status != "pending" or self._question_factory_used is factory
+        ):
+            # A card follows its request by itself; rebuilding it would drop a half-typed answer.
+            widget = current
+        elif request.status == "pending" and factory is not None:
+            widget = factory(request, self.state)
+        else:
+            widget = QuestionCard(request, self.state, redacted=self.redacted, readonly=True)
+            factory = None
+        if widget is not current:
+            if current is not None and hasattr(current, "release"):
+                current.release()
+            self._question_card, self._question_factory_used = widget, factory
+        if isinstance(widget, QuestionCard):
+            widget.embedded = True
+        self._question.param.update(objects=[widget], visible=True)
+        self._update_header()
+
     def _watch_artifacts(self, *_):
         if self._unwatch_artifacts is not None:
             self._unwatch_artifacts()
@@ -475,6 +533,13 @@ class ToolCallCard(Viewer):
         if self._approval_watcher is not None:
             self._approval_watcher[0].param.unwatch(self._approval_watcher[1])
             self._approval_watcher = None
+        if self._question_watcher is not None:
+            self._question_watcher[0].param.unwatch(self._question_watcher[1])
+            self._question_watcher = None
+        if self._question_card is not None:
+            if hasattr(self._question_card, "release"):
+                self._question_card.release()
+            self._question_card = None
         if self._state_watcher is not None:
             self.state.param.unwatch(self._state_watcher)
             self._state_watcher = None

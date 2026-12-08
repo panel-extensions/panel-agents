@@ -45,12 +45,12 @@ _DIALOG_SX = {
 class AgentDrawer(Viewer):
     """
     A collapsible right-hand drawer holding an ``AgentChat``, with views
-    of the session's artifacts and pending approvals.
+    of the session's artifacts and pending approvals and questions.
 
     Given ``main``, the drawer renders beside that content and, in the
     persistent variant, narrows it while open. Place ``toggle`` in the
     app's header to open and close it; its badge counts pending
-    approvals. To use the drawer as the contextbar of a ``pmui.Page``
+    approvals and questions. To use the drawer as the contextbar of a ``pmui.Page``
     instead, put ``content`` in the page's ``contextbar``.
 
     >>> drawer = AgentDrawer(runner, main=dashboard, title="Assistant")
@@ -117,6 +117,10 @@ class AgentDrawer(Viewer):
         Permission hook ``(request, user) -> bool`` for approvals.
         Defaults to the runner's ``approval_policy.can_approve``.""")
 
+    can_answer = param.Callable(default=None, allow_None=True, doc="""
+        Permission hook ``(request, user) -> bool`` for answering the
+        agent's questions. Defaults to the runner's ``can_answer``.""")
+
     on_apply = param.Callable(default=None, allow_None=True, doc="""
         Callback ``(artifact, version)`` applying a version of a document
         artifact to the host app; see ``ArtifactView.on_apply``.""")
@@ -138,10 +142,15 @@ class AgentDrawer(Viewer):
         follow_policy = "can_approve" not in params and isinstance(runner, param.Parameterized) and "approval_policy" in runner.param
         if "can_approve" not in params and (policy := getattr(runner, "approval_policy", None)) is not None:
             params["can_approve"] = policy.can_approve
+        follow_answer = "can_answer" not in params and isinstance(runner, param.Parameterized) and "can_answer" in runner.param
+        if follow_answer:
+            params["can_answer"] = runner.can_answer
         super().__init__(**params)
         if follow_policy:
             runner.param.watch(lambda e: setattr(self, "can_approve", e.new.can_approve if e.new is not None else None), "approval_policy")
-        self._pending_seen = len(self.state.pending_approvals)
+        if follow_answer:
+            runner.param.watch(lambda e: setattr(self, "can_answer", e.new), "can_answer")
+        self._pending_seen = self._waiting()
 
         chat_params = dict(self.chat_params)
         # The drawer is the chat's frame, so the feed's own card is flat rather than a raised card inside it.
@@ -150,7 +159,7 @@ class AgentDrawer(Viewer):
             **chat_params.pop("feed_params", {}),
         }
         self._chat = AgentChat(
-            state=self.state, runner=self.runner, can_approve=self.can_approve,
+            state=self.state, runner=self.runner, can_approve=self.can_approve, can_answer=self.can_answer,
             **{"feed_params": feed_params, "on_show_run": self.show_run, **chat_params},
         )
         self._artifacts = ArtifactPane(state=self.state, on_apply=self.on_apply, show_list=False, on_show_run=self.show_run)
@@ -163,7 +172,7 @@ class AgentDrawer(Viewer):
             label="Artifact", options={}, size="small", sizing_mode="stretch_width", margin=(8, 8, 0, 8),
         )
         self._artifact_select.param.watch(self._on_artifact_select, "value")
-        self._approvals = ApprovalQueue(self.state, can_approve=self.can_approve, title="Pending approvals")
+        self._approvals = ApprovalQueue(self.state, can_approve=self.can_approve, can_answer=self.can_answer, title="Pending approvals")
 
         self._views = {
             "chat": pmui.Column(self._chat, sizing_mode="stretch_both", margin=0),
@@ -260,7 +269,7 @@ class AgentDrawer(Viewer):
         self._resize = DrawerResizeNotifier(open=self.open, width=0, height=0, margin=0)
         self._resize.param.watch(lambda e: self._sync_variant(), "window_width")
 
-        self.state.param.watch(self._on_pending, "pending_approvals")
+        self.state.param.watch(self._on_pending, ["pending_approvals", "pending_questions"])
         self._watch_store()
         self.state.param.watch(lambda e: self._watch_store(), "artifacts")
         self._sync_tabs()
@@ -286,7 +295,7 @@ class AgentDrawer(Viewer):
     def toggle(self) -> Viewable:
         """
         A button opening and closing the drawer for the app's header. It
-        shows the number of pending approvals, includes it in its
+        shows the number of pending approvals and questions, includes it in its
         accessible name and reports whether the drawer is open with
         ``aria-expanded``.
         """
@@ -372,7 +381,7 @@ class AgentDrawer(Viewer):
         n = len(self.state.artifacts)
         self._artifacts_badge.content = n
         self._artifacts_badge.visible = chat and self.show_artifacts and n > 0
-        pending = len(self.state.pending_approvals)
+        pending = self._waiting()
         self._pending_bar.visible = chat and self.show_approvals and pending > 0
         self._pending_text.object = f"{pending} {'action waits' if pending == 1 else 'actions wait'} for you"
 
@@ -440,14 +449,18 @@ class AgentDrawer(Viewer):
             main = pmui.Column(self.main, sizing_mode="stretch_both", margin=0, styles={"min-width": "0"})
             self._layout.objects = [main, self._drawer, self._resize]
 
-    @param.depends("can_approve", "on_apply", watch=True)
+    @param.depends("can_approve", "can_answer", "on_apply", watch=True)
     def _propagate(self):
-        self._chat.can_approve = self.can_approve
-        self._approvals.can_approve = self.can_approve
+        self._chat.param.update(can_approve=self.can_approve, can_answer=self.can_answer)
+        self._approvals.param.update(can_approve=self.can_approve, can_answer=self.can_answer)
         self._artifacts.on_apply = self.on_apply
 
+    def _waiting(self) -> int:
+        """The approvals and questions waiting for a person."""
+        return len(self.state.pending_approvals) + len(self.state.pending_questions)
+
     def _on_pending(self, *events):
-        pending = len(self.state.pending_approvals)
+        pending = self._waiting()
         self._toggle.count = pending
         if pending > self._pending_seen and self.open_on_approval and self._variant == "persistent":
             self.open = True
