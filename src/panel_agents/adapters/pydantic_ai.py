@@ -601,7 +601,7 @@ def _receipt(messages: list[Any]) -> str | None:
     return None
 
 
-def _deciders(ctx: RunContext[Any], own: AbstractCapability[Any]) -> list[str]:
+def _deciders(ctx: RunContext[Any], runner: AgentRunner) -> list[str]:
     """Names of the run's other capabilities that can resolve deferred tool calls, e.g. ApprovalReviewer."""
     try:
         capabilities = getattr(ctx, "capabilities", None) or {}
@@ -610,7 +610,7 @@ def _deciders(ctx: RunContext[Any], own: AbstractCapability[Any]) -> list[str]:
     base = AbstractCapability.handle_deferred_tool_calls
     names = []
     for capability in capabilities.values():
-        if capability is own or getattr(type(capability), "handle_deferred_tool_calls", base) is base:
+        if getattr(capability, "runner", None) is runner or getattr(type(capability), "handle_deferred_tool_calls", base) is base:
             continue
         names.append(type(capability).__name__)
     return list(dict.fromkeys(names))
@@ -638,7 +638,7 @@ class _RunCapability(AbstractCapability[Any]):
     _sent: list[Any] | None = None
 
     async def before_run(self, ctx: RunContext[Any]) -> None:
-        deciders = _deciders(ctx, self)
+        deciders = _deciders(ctx, self.runner)
         self.runner._stream.decider = deciders[0] if len(deciders) == 1 else "agent"
         policy = self.runner.approval_policy
         if deciders and policy is not None and any(rule.approvers is not None for rule in policy.rules):
@@ -952,10 +952,6 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             yield ev.ApprovalResolved(
                 tool_call_id=tool_call_id, approved=approved, args=args, reason=reason, actor=self.decider,
             )
-        for call in event.requests.calls:
-            # Shown read-only until _QuestionCapability receives the call: an AskUser answerer may answer it first.
-            if (asked := _question_asked(event.requests, call, False)) is not None:
-                yield asked
 
     async def handle_enqueued_messages(self, event: EnqueuedMessagesEvent) -> AsyncIterator[ev.Event]:
         parts = event.parts or [p for m in event.messages for p in getattr(m, "parts", ())]
