@@ -26,7 +26,7 @@ from ._mentions import MentionChips
 from .approval import ApprovalCard
 from .approval import approval_factory as default_approval_factory
 from .artifact_cell import ArtifactAction, ArtifactCell
-from .guardrail import guardrail_summary
+from .guardrail import guardrail_severity, guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
 from .tool_call import ToolCallCard, _format_duration
@@ -994,7 +994,8 @@ class AgentChat(Viewer):
         )
         guarded = guardrail_summary(run.guardrails) if self.show_guardrails else ""
         if guarded:
-            footer += f'<div class="usage guardrails">{escape(guarded)}</div>'
+            severity = guardrail_severity(run.guardrails)
+            footer += f'<div class="usage guardrails {severity}">{escape(guarded)}</div>'
         row = self._usage_rows.get(run_id)
         if row is not None and row._usage == (footer, linked):
             return row

@@ -193,7 +193,7 @@ async def test_chat_summarizes_a_runs_guardrails():
 
     footer = chat._usage_rows[runner.run_id]
     html = footer.objects[0].object if hasattr(footer, "objects") else footer.object
-    assert "1 guardrail fired: Blocked · Answer" in html
+    assert '<div class="usage guardrails block">1 guardrail fired: Blocked · Answer</div>' in html
 
     chat.show_guardrails = False
     footer = chat._usage_rows[runner.run_id]
@@ -268,3 +268,167 @@ async def test_edited_arguments_are_checked_again():
     assert [r["amount"] for r in requests] == [500]
     assert refunds == []
     assert [(e.action, e.severity) for e in fired(state)] == [("approve", "info"), ("block", "block")]
+
+
+async def test_value_only_input_guard_is_called_with_the_prompt():
+    prompts = []
+
+    def refuse(prompt):
+        prompts.append(prompt)
+        return False
+
+    runner = make_runner(make_agent(capabilities=[InputGuardrail(report_guardrail(refuse))]))
+    await runner.run("hi")
+
+    assert prompts == ["hi"]
+    [event] = fired(runner.state)
+    assert (event.name, event.stage, event.action) == ("refuse", "input", "block")
+
+
+async def test_harness_detector_redacts_a_tool_result():
+    from pydantic_ai_harness.guardrails.detectors import for_tool_result_text, personal_data
+
+    agent = Agent(tool_then_text(), capabilities=[
+        ToolGuardrail(result_guard=report_guardrail(for_tool_result_text(personal_data()), "PII")),
+    ])
+
+    @agent.tool_plain
+    def lookup(name: str) -> str:
+        return f"Write to {name.lower()}@example.com"
+
+    runner = make_runner(agent)
+    await runner.run("How do I reach Ada?")
+
+    assert runner.state.runs[runner.run_id].status == "finished"
+    [event] = fired(runner.state)
+    assert (event.name, event.stage, event.action, event.tool_name) == ("PII", "tool_result", "replace", "lookup")
+    assert "ada@example.com" not in runner.state.tool_calls["call-1"].result
+
+
+async def test_guard_chain_reports_each_guard():
+    def first(prompt):
+        return True
+
+    def second(ctx, prompt):
+        return GuardrailResult.block("Second says no.")
+
+    runner = make_runner(make_agent(capabilities=[InputGuardrail(report_guardrail([first, second]))]))
+    await runner.run("hi")
+
+    [event] = fired(runner.state)
+    assert (event.name, event.action, event.message) == ("second", "block", "Second says no.")
+
+
+def test_report_guardrail_refuses_what_is_not_a_guard():
+    with pytest.raises(TypeError, match="sequence of guards"):
+        report_guardrail(42)
+
+
+async def test_non_bool_verdict_warns():
+    def label(prompt):
+        return "unsafe"
+
+    runner = make_runner(make_agent(capabilities=[InputGuardrail(report_guardrail(label))]))
+    with pytest.warns(UserWarning, match="read for truthiness"):
+        await runner.run("hi")
+    assert fired(runner.state) == []
+
+
+async def test_retry_output_guard_reports_a_warning_and_the_run_succeeds():
+    attempts = []
+
+    def once(ctx, output):
+        attempts.append(output)
+        return GuardrailResult.retry("Say it again.") if len(attempts) == 1 else GuardrailResult.allow()
+
+    runner = make_runner(make_agent(capabilities=[OutputGuardrail(report_guardrail(once))]))
+    await runner.run("hi")
+
+    assert runner.state.runs[runner.run_id].status == "finished"
+    [event] = fired(runner.state)
+    assert (event.stage, event.action, event.severity, event.message) == ("output", "retry", "warning", "Say it again.")
+
+
+async def test_native_approve_verdict_is_reported_once_with_its_reason():
+    def needs_eyes(ctx, call):
+        return GuardrailResult.approve()
+
+    agent, refunds = refund_agent([ToolGuardrail(guard=report_guardrail(needs_eyes, "Eyes"))])
+    runner = AgentRunner(agent, RunState(flush_interval=0))
+    state = runner.state
+
+    def approve(event):
+        if isinstance(event, ev.ApprovalRequested):
+            asyncio.get_running_loop().call_soon(lambda: state.resolve_approval(event.tool_call_id, approved=True))
+
+    state.subscribe(approve)
+    await runner.run("Refund")
+
+    assert refunds == [50]
+    assert state.approvals["call-1"].flagged == "Eyes: The guardrail asked for approval of this call."
+    assert [(e.action, e.severity) for e in fired(state)] == [("approve", "info")]
+
+
+async def test_runs_outside_a_runner_leave_no_stashed_events():
+    from panel_agents.adapters import pydantic_ai as adapter
+
+    def redact(ctx, info):
+        return GuardrailResult.replace("redacted")
+
+    agent = make_agent(capabilities=[ToolGuardrail(result_guard=report_guardrail(redact))])
+    before = dict(adapter._unstreamed)
+    for _ in range(3):
+        async with agent.run_stream_events("hi") as events:
+            async for _ in events:
+                pass
+
+    assert adapter._unstreamed == before
+
+
+async def test_flagged_calls_are_forgotten_once_allowed():
+    def flag_once(ctx, call):
+        return GuardrailResult.allow() if ctx.tool_call_approved else GuardrailResult.block("Flagged.")
+
+    wrapped = report_guardrail(flag_once, escalate=True)
+    agent, refunds = refund_agent([ToolGuardrail(guard=wrapped)])
+    runner = AgentRunner(agent, RunState(flush_interval=0))
+    state = runner.state
+
+    def approve(event):
+        if isinstance(event, ev.ApprovalRequested):
+            asyncio.get_running_loop().call_soon(lambda: state.resolve_approval(event.tool_call_id, approved=True))
+
+    state.subscribe(approve)
+    await runner.run("Refund")
+
+    assert refunds == [50]
+    escalated = next(c.cell_contents for c in wrapped.__closure__ if isinstance(c.cell_contents, dict))
+    assert escalated == {}
+
+
+def test_guardrail_log_unwatches_a_replaced_state():
+    old, new = RunState(flush_interval=0), RunState(flush_interval=0)
+    log = GuardrailLog(old)
+    watchers = len(old.param.watchers.get("runs", {}).get("value", []))
+    log.state = new
+
+    assert len(old.param.watchers.get("runs", {}).get("value", [])) == watchers - 1
+    old.apply(ev.RunStarted(run_id="r1"))
+    old.apply(ev.GuardrailFired(run_id="r1", name="PII", stage="input", action="block", severity="block"))
+    assert [o.object for o in log.__panel__().objects] == ["No guardrail has fired yet."]
+
+
+async def test_chat_footer_is_coloured_by_the_worst_severity():
+    attempts = []
+
+    def once(ctx, output):
+        attempts.append(output)
+        return GuardrailResult.retry("Again.") if len(attempts) == 1 else GuardrailResult.allow()
+
+    runner = make_runner(make_agent(capabilities=[OutputGuardrail(report_guardrail(once))]))
+    chat = AgentChat(runner=runner)
+    await runner.run("hi")
+
+    footer = chat._usage_rows[runner.run_id]
+    html = footer.objects[0].object if hasattr(footer, "objects") else footer.object
+    assert '<div class="usage guardrails warning">' in html

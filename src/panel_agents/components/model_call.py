@@ -64,6 +64,8 @@ USAGE_CSS = """
   color: var(--mui-palette-text-secondary, rgba(127, 127, 127, 0.9));
 }
 .usage.guardrails { color: var(--mui-palette-warning-main, #ed6c02); }
+.usage.guardrails.block { color: var(--mui-palette-error-main, #d32f2f); }
+.usage.guardrails.info { color: var(--mui-palette-info-main, #0288d1); }
 """
 
 

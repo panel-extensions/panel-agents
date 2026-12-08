@@ -57,6 +57,7 @@ class GuardrailLog(Viewer):
         super().__init__(**params)
         self._entries = pmui.Column(sizing_mode="stretch_width", margin=0)
         self._watchers: dict[str, Any] = {}
+        self._state_watcher: tuple[RunState, Any] | None = None
         self._watch_state()
 
     @param.depends("state", watch=True)
@@ -64,8 +65,12 @@ class GuardrailLog(Viewer):
         for run, watcher in self._watchers.values():
             run.param.unwatch(watcher)
         self._watchers = {}
+        if self._state_watcher is not None:
+            state, watcher = self._state_watcher
+            state.param.unwatch(watcher)
+            self._state_watcher = None
         if self.state is not None:
-            self.state.param.watch(self._watch_runs, "runs")
+            self._state_watcher = (self.state, self.state.param.watch(self._watch_runs, "runs"))
         self._watch_runs()
 
     def _watch_runs(self, *_):
@@ -120,4 +125,10 @@ def guardrail_summary(run_guardrails: list[ev.GuardrailFired]) -> str:
     return f"{len(run_guardrails)} {noun} fired: {', '.join(labels)}"
 
 
-__all__ = ["GuardrailLog", "guardrail_label", "guardrail_summary"]
+def guardrail_severity(run_guardrails: list[ev.GuardrailFired]) -> str:
+    """The worst severity among a run's guardrail events: 'block', 'warning' or 'info'."""
+    severities = {g.severity for g in run_guardrails}
+    return next((s for s in ("block", "warning") if s in severities), "info")
+
+
+__all__ = ["GuardrailLog", "guardrail_label", "guardrail_severity", "guardrail_summary"]

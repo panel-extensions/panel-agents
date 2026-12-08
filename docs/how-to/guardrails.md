@@ -6,12 +6,13 @@ panel-agents knows nothing about the checks themselves. Any guard works: your ow
 
 ## Report a guard
 
-Wrap the guard where you pass it to a guardrail capability. The wrapped guard is called with the run context and the value, as pydantic-ai-enkrypt's guards are, and returns a `GuardrailResult` or a bool. The second argument names it in the UI and defaults to the function's name.
+Wrap the guard where you pass it to a guardrail capability. As in the harness, a guard with two positional parameters is called with the run context and the value, as pydantic-ai-enkrypt's guards are, and one with a single parameter, such as the harness's detectors, with the value alone. It returns a `GuardrailResult` or a bool. A list of guards is wrapped guard by guard and still runs as a chain. The second argument names the guard in the UI and defaults to the function's name.
 
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_enkrypt import Enkrypt
 from pydantic_ai_harness import GuardrailResult, InputGuardrail, OutputGuardrail, ToolGuardrail
+from pydantic_ai_harness.guardrails.detectors import personal_data
 
 from panel_agents.adapters.pydantic_ai import AgentRunner, report_guardrail
 
@@ -22,16 +23,17 @@ agent = Agent(
         InputGuardrail(report_guardrail(enkrypt.injection_attack(), "Prompt injection")),
         ToolGuardrail(result_guard=report_guardrail(enkrypt.pii(entities=["pii"]), "Personal data")),
         OutputGuardrail(report_guardrail(enkrypt.toxicity(), "Toxicity")),
+        InputGuardrail(report_guardrail(personal_data(), "Prompt redaction")),
     ],
 )
 runner = AgentRunner(agent)
 ```
 
-Each event records the guard's name, the `stage` it checked (`input`, `output`, `tool_args` or `tool_result`), the `action` it took (`block`, `raise`, `retry`, `replace` or `approve`), its message and, for tool stages, the tool call. A blocked or raised verdict has severity `block` and counts as a problem of the run in `RunState.span`; a redaction or retry is a `warning`. A guard that raises, or a blocked output (which the harness raises as `OutputBlocked`), ends the run with an error, and its event is still recorded.
+Each event records the guard's name, the `stage` it checked (`input`, `output`, `tool_args` or `tool_result`), the `action` it took (`block`, `raise`, `retry`, `replace` or `approve`), its message and, for tool stages, the tool call. A blocked or raised verdict has severity `block` and counts as a problem of the run in `RunState.span`; a redaction or retry is a `warning`, and an `approve` verdict, which puts the call to a person with the guard's message as its reason, is `info`. A guard that raises, or a blocked output (which the harness raises as `OutputBlocked`), ends the run with an error, and its event is still recorded.
 
 ## Where they show
 
-`AgentChat` adds a line under a finished run's last message, such as "1 guardrail fired: Redacted · Tool result (lookup_customer)", next to the usage line. `show_guardrails=False` leaves it out.
+`AgentChat` adds a line under a finished run's last message, such as "1 guardrail fired: Redacted · Tool result (lookup_customer)", next to the usage line, coloured by the most severe event. `show_guardrails=False` leaves it out.
 
 `GuardrailLog(state)` lists every guardrail event of a session, newest first, with the guard's name, what it did and its message. Put it beside the chat, for example in a sidebar:
 
