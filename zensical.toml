@@ -14,6 +14,7 @@ nav = [
     {"Arrange the Chat" = "how-to/chat.md"},
     {"Dock an Agent Beside an App" = "how-to/agent-drawer.md"},
     {"Require Approval" = "how-to/approvals.md"},
+    {"Show Guardrails" = "how-to/guardrails.md"},
     {"Document Artifacts" = "how-to/document-artifacts.md"},
     {"Act on the Page" = "how-to/ui-actions.md"},
     {"Serve Tools over MCP" = "how-to/mcp.md"},

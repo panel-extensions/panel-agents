@@ -15,12 +15,14 @@ summary while the UI receives the full value.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator
+import warnings
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -56,7 +58,7 @@ from pydantic_core import to_jsonable_python
 
 from .. import events as ev
 from ..actions import Action, ActionRegistry
-from ..context import _scope
+from ..context import _scope, current_run_id
 from ..policy import ApprovalPolicy
 from ..recording import _dump_event
 from .cassette import Cassette, CassetteError, Divergence, RecordedFailure, use_cassette
@@ -90,6 +92,7 @@ __all__ = [
     "load_model_calls",
     "merge_model_calls",
     "publish_artifact",
+    "report_guardrail",
     "use_cassette",
 ]
 
@@ -292,6 +295,162 @@ class ActionToolset(AbstractToolset[Any]):
             raise
         except Exception as e:
             raise ToolFailed(f"{type(e).__name__}: {e}") from e
+
+
+@dataclass(kw_only=True)
+class _GuardrailEvent(CapabilityEvent, namespace="panel_agents"):
+    name: str
+    stage: str
+    action: str
+    message: str = ""
+
+
+_GUARDRAIL_KEY = "panel_agents.guardrail"
+
+_SEVERITY = {"block": "block", "raise": "block", "retry": "warning", "replace": "warning", "approve": "info"}
+
+_GUARDRAIL_MESSAGES = {
+    "replace": "The guardrail changed the {what}.",
+    "approve": "The guardrail asked for approval of this call.",
+    "retry": "The guardrail asked the model to try again.",
+}
+
+_WHAT = {"input": "prompt", "output": "output", "tool_args": "tool arguments", "tool_result": "tool result"}
+
+# Guardrail events not yet streamed, by run: if the run fails first, the runner applies them itself.
+_unstreamed: dict[str, list[_GuardrailEvent]] = {}
+
+# Flagged calls awaiting approval are forgotten oldest first, so denied ones don't pile up.
+_MAX_ESCALATED = 256
+
+
+def _stage(ctx: RunContext[Any], value: Any) -> str:
+    # Matched by name so the adapter does not need pydantic-ai-harness to import.
+    kind = type(value).__name__
+    if kind == "ToolResultInfo":
+        return "tool_result"
+    if kind == "ToolCallInfo":
+        return "tool_args"
+    return "output" if ctx.messages and isinstance(ctx.messages[-1], ModelResponse) else "input"
+
+
+def _takes_ctx(guard: Any) -> bool:
+    # Mirrors the harness: a second positional parameter means the guard wants the run context first.
+    try:
+        try:
+            parameters = list(inspect.signature(guard, eval_str=True).parameters.values())
+        except NameError:
+            parameters = list(inspect.signature(guard).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if len(positional) < 2:
+        return len(parameters) > 1 and any(p.kind is p.VAR_POSITIONAL for p in parameters)
+    if positional[1].default is inspect.Parameter.empty:
+        return True
+    annotation = positional[0].annotation
+    if annotation in (inspect.Parameter.empty, Any, object) or isinstance(annotation, str):
+        return True
+    return "RunContext" in repr(annotation)
+
+
+def report_guardrail(guard: Any, name: str | None = None, *, escalate: bool = False) -> Any:
+    """
+    Wrap a pydantic-ai-harness guard so every verdict other than allow is
+    shown in the UI as a ``GuardrailFired`` event.
+
+    Pass the result wherever the guard went: ``InputGuardrail``,
+    ``OutputGuardrail`` or ``ToolGuardrail``. Like the harness, the guard is
+    called with the run context and the value when it takes two positional
+    parameters and with the value alone otherwise, so the harness's
+    detectors work too, and may return a ``GuardrailResult`` or a bool. A
+    sequence of guards is wrapped guard by guard and still runs as a chain.
+    ``name`` labels the event and defaults to the guard's function name.
+
+    With ``escalate``, a tool call the guard blocks is put to a person
+    instead, as an approval showing the guard's reason; approving it runs
+    the call. It applies to ``ToolGuardrail(guard=...)`` only.
+    """
+    if not callable(guard) and isinstance(guard, Sequence) and not isinstance(guard, (str, bytes)):
+        return [report_guardrail(g, name, escalate=escalate) for g in guard]
+    if not callable(guard):
+        raise TypeError(f"report_guardrail expects a guard or a sequence of guards, got {type(guard).__name__}.")
+    from pydantic_ai_harness.guardrails import GuardrailError, GuardrailResult
+
+    label = name or getattr(guard, "__name__", None) or type(guard).__name__
+    takes_ctx = _takes_ctx(guard)
+    escalated: dict[str | None, str] = {}
+
+    async def emit(ctx: RunContext[Any], stage: str, action: str, message: str):
+        event = _GuardrailEvent(name=label, stage=stage, action=action, message=message)
+        if stage.startswith("tool"):
+            event.tool_call_id, event.tool_name = ctx.tool_call_id, ctx.tool_name
+        # The harness may end the run after this returns (a blocked output raises), and the stream with
+        # it. Only an AgentRunner's own run is stashed: it is the one that applies and clears the stash.
+        if ctx.run_id and current_run_id() == ctx.run_id:
+            _unstreamed.setdefault(ctx.run_id, []).append(event)
+        await ctx.emit(event)
+
+    async def ask(ctx: RunContext[Any], stage: str, message: str, flagged: str | None = None):
+        if flagged is not None:
+            escalated[ctx.tool_call_id] = flagged
+            while len(escalated) > _MAX_ESCALATED:
+                escalated.pop(next(iter(escalated)))
+        await emit(ctx, stage, "approve", message)
+        raise ApprovalRequired(metadata={_GUARDRAIL_KEY: {"name": label, "message": message}})
+
+    async def reported(ctx: RunContext[Any], value: Any) -> Any:
+        stage = _stage(ctx, value)
+        try:
+            verdict = guard(ctx, value) if takes_ctx else guard(value)
+            if inspect.isawaitable(verdict):
+                verdict = await verdict
+        except GuardrailError as e:
+            await emit(ctx, stage, "raise", str(e) or f"The guardrail stopped the run at the {_WHAT[stage]}.")
+            raise
+        if not isinstance(verdict, GuardrailResult):
+            if not isinstance(verdict, bool):
+                warnings.warn(
+                    f"Guard {label} returned {type(verdict).__name__}, which is read for truthiness, so a truthy "
+                    "label such as 'unsafe' allows the value. Return bool(...) or a GuardrailResult.",
+                    UserWarning, stacklevel=2,
+                )
+            verdict = GuardrailResult.allow() if verdict else GuardrailResult.block()
+        if verdict.action == "allow":
+            if stage == "tool_args":
+                escalated.pop(ctx.tool_call_id, None)
+            return verdict
+        if stage == "tool_args" and verdict.action == "approve":
+            # The harness evaluates the guard again once the call is approved; that is not a new verdict.
+            if ctx.tool_call_approved:
+                return GuardrailResult.allow()
+            await ask(ctx, stage, verdict.message or _GUARDRAIL_MESSAGES["approve"])
+        if escalate and stage == "tool_args" and verdict.action == "block":
+            # Only this guard's own approval of the arguments it flagged lets the call through, not
+            # an approval from a policy or one with edited arguments.
+            flagged = json.dumps(dict(value.args), sort_keys=True, default=str)
+            if ctx.tool_call_approved:
+                if escalated.pop(ctx.tool_call_id, None) == flagged:
+                    return GuardrailResult.allow()
+                # pydantic-ai cannot ask again about an approved call, so arguments the guard did not
+                # put to a person are refused instead.
+                message = verdict.message or "The guardrail blocked the tool arguments."
+                await emit(ctx, stage, "block", message)
+                return verdict
+            await ask(ctx, stage, verdict.message or "The guardrail flagged this call.", flagged)
+        message = verdict.message or _GUARDRAIL_MESSAGES.get(verdict.action, "The guardrail blocked the {what}.")
+        await emit(ctx, stage, verdict.action, message.format(what=_WHAT[stage]))
+        return verdict
+
+    reported.__name__ = label
+    return reported
+
+
+def _guardrail_fired(event: _GuardrailEvent) -> ev.GuardrailFired:
+    return ev.GuardrailFired(
+        name=event.name, message=event.message, severity=_SEVERITY.get(event.action, "warning"),
+        stage=event.stage, action=event.action, tool_call_id=event.tool_call_id, tool_name=event.tool_name,
+    )
 
 
 @dataclass
@@ -506,11 +665,13 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             tool_def = self.tool_defs.get(call.tool_name)
             args = self.validated_args.get(call.tool_call_id, call.args_as_dict())
             rule = self.approval_policy.rule_for(call.tool_name, args) if self.approval_policy else None
+            guardrail = (event.requests.metadata.get(call.tool_call_id) or {}).get(_GUARDRAIL_KEY)
             yield ev.ApprovalRequested(
                 tool_call_id=call.tool_call_id, tool_name=call.tool_name, args=args,
                 schema=tool_def.parameters_json_schema if tool_def else None,
                 description=tool_def.description if tool_def else None,
                 labels=dict(rule.labels) if rule is not None and rule.labels else None,
+                reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
             )
 
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[ev.Event]:
@@ -542,7 +703,11 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             yield ev.Custom(name=event.name, value=event.to_payload())
 
     async def handle_capability_event(self, event: CapabilityEvent) -> AsyncIterator[ev.Event]:
-        if isinstance(event, _ModelRequestEvent):
+        if isinstance(event, _GuardrailEvent):
+            if event in (stashed := _unstreamed.get(self.run_id, [])):
+                stashed.remove(event)
+            yield _guardrail_fired(event)
+        elif isinstance(event, _ModelRequestEvent):
             yield ev.ModelRequestStarted(request_id=event.request_id, model=event.model)
         elif isinstance(event, _UsageEvent):
             timing = {}
@@ -773,6 +938,7 @@ class AgentRunner(param.Parameterized):
             stream.error = e
             self._close(stream, ev.RunError(run_id=run_id, message=_error_message(e), code=type(e).__name__))
         finally:
+            _unstreamed.pop(run_id, None)
             self._token = None
             self._capability = None
             self._early.clear()
@@ -799,6 +965,8 @@ class AgentRunner(param.Parameterized):
                 model=request["model"], duration=request["duration"], request_id=request["request_id"],
                 error=error.message, run_id=stream.run_id,
             ))
+        for event in _unstreamed.pop(stream.run_id, []):
+            self.state.apply(stream._stamp(_guardrail_fired(event)))
         self.state.apply(error)
 
     def _trace(self, messages: list[Any]):

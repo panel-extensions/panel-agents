@@ -303,6 +303,11 @@ class ApprovalCard(Viewer):
         )
         self._policy = pmui.Alert(object="", severity="info", variant="outlined", visible=False, sizing_mode="stretch_width", margin=(4, 4))
         self._error = pmui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(4, 4))
+        # The guardrail's message can quote the flagged text, which an attacker may control.
+        self._flagged = pmui.Alert(
+            object=_escape_markdown(self.request.flagged or ""), title="Flagged by a guardrail", severity="warning",
+            variant="outlined", visible=bool(self.request.flagged), sizing_mode="stretch_width", margin=(0, 4, 8, 4),
+        )
         self._title = _plain_typography(
             self.request.tool_name, variant="subtitle1", margin=(0, 8, 0, 4),
             sx={"fontWeight": 600, "fontFamily": "ui-monospace, SFMono-Regular, Menlo, monospace"},
@@ -343,7 +348,7 @@ class ApprovalCard(Viewer):
                 self._header.objects = [self._title, self._description, self._edit_toggle]
             else:
                 self._header.objects = [self._title, self._edit_toggle]
-            body = [self._header, self._args_pane, self._form_holder, self._diff_section, self._reason, self._policy, self._error, self._actions_row]
+            body = [self._header, self._flagged, self._args_pane, self._form_holder, self._diff_section, self._reason, self._policy, self._error, self._actions_row]
             self._layout.param.update(
                 variant="elevation", elevation=0, margin=(2, 0),
                 sx={
@@ -360,7 +365,7 @@ class ApprovalCard(Viewer):
             if self._description is not None:
                 self._description.param.update(margin=(0, 4, 8, 4), styles={})
                 body.append(self._description)
-            body += [self._args_pane, self._form_holder, self._diff_section, self._reason, self._policy, self._error, self._actions_row]
+            body += [self._flagged, self._args_pane, self._form_holder, self._diff_section, self._reason, self._policy, self._error, self._actions_row]
             self._layout.param.update(
                 variant="outlined", margin=(6, 0),
                 sx={"padding": "12px 14px", "borderLeft": "4px solid", "borderLeftColor": "warning.main", "borderRadius": "8px"},
