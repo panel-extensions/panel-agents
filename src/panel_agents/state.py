@@ -504,11 +504,15 @@ class RunSpan(_UsageTotals):
     @property
     def context_usage(self) -> ev.CapabilityReported | None:
         """The last context usage measurement of the run or its child runs."""
-        measured = [c for r in self.runs if (c := r.context_usage) is not None]
-        return max(measured, key=lambda c: c.timestamp) if measured else None
+        return _latest_context(self.runs)
 
 
 _CONTEXT_KIND = "report_context_usage.measured"
+
+
+def _latest_context(runs: Iterable[RunInfo]) -> ev.CapabilityReported | None:
+    measured = [c for r in runs if (c := r.context_usage) is not None]
+    return max(measured, key=lambda c: c.timestamp) if measured else None
 
 
 def _notes(runs: Iterable[RunInfo]) -> list[ev.CapabilityReported | ev.NoticeInjected]:
@@ -644,8 +648,7 @@ class RunState(param.Parameterized):
     @property
     def context_usage(self) -> ev.CapabilityReported | None:
         """The session's latest context usage measurement, from any run."""
-        measured = [c for r in self.runs.values() if (c := r.context_usage) is not None]
-        return max(measured, key=lambda c: c.timestamp) if measured else None
+        return _latest_context(self.runs.values())
 
     @property
     def dropped_events(self) -> int:
@@ -1234,8 +1237,7 @@ class RunState(param.Parameterized):
         if request is None or request.status != "pending":
             return
         check = self._decision_check
-        # A decision with an actor was made by the run itself, e.g. by a reviewer model, so no policy applies to it.
-        if event.actor is None and check is not None and check(request, event.user, event.args if event.approved else None, event.approved):
+        if check is not None and check(request, event.user, event.args if event.approved else None, event.approved):
             return
         request._decision = event
         request.param.update(

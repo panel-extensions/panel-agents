@@ -39,7 +39,9 @@ class ApprovalRule:
         Who may decide: a collection of user names, or a callable
         ``(request, user) -> bool``. ``user`` is None when the app has no
         authentication, and a callable that raises denies. None lets
-        anyone decide.
+        anyone decide. Only people's decisions are checked: a call that
+        a deferred-call handler of the agent decides first, e.g.
+        pydantic-ai-harness's ``ApprovalReviewer``, never reaches them.
     labels
         Wording of the decision actions on the approval card, queue and
         tool-call badge, e.g. ``{"deny": "Remove", "denied": "Removed"}``
@@ -102,6 +104,10 @@ class ApprovalPolicy:
     ``timeout`` is how many seconds a call waits for a decision before it
     is denied, for every rule without a ``timeout`` of its own and for
     calls that tools put to a person themselves. None waits indefinitely.
+
+    The policy decides which calls ``AgentRunner`` puts to a person. The
+    agent's own deferred-call handlers, e.g. an ``ApprovalReviewer``, run
+    first and decide calls without the ``approvers`` check.
 
     >>> policy = ApprovalPolicy([
     ...     "save_*",
@@ -167,3 +173,11 @@ def _with_args(request: ApprovalRequest, args: dict[str, Any]) -> ApprovalReques
 
 
 __all__ = ["ApprovalPolicy", "ApprovalRule"]
+
+
+def _format_timeout(seconds: float) -> str:
+    """An approval timeout in words, e.g. "10 minutes"."""
+    if seconds < 90:
+        return f"{seconds:g} seconds"
+    minutes = seconds / 60
+    return f"{minutes:.0f} minutes" if minutes < 90 else f"{minutes / 60:.1f} hours"

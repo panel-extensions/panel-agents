@@ -62,7 +62,7 @@ The summary is a string formatted with the event's data, or a callable taking th
 
 ## Approvals another capability decides
 
-`ApprovalReviewer` lets a second model approve low-risk calls that need approval. A call it approves never asks a person: the run's approval cards are only shown for the calls still undecided once the run's other deferred-call handlers had their say, and a call they decided is recorded with what decided it, `ApprovalRequest.actor`, e.g. "Approved · run_sql by ApprovalReviewer". Such a decision was made by the run itself, so the approval policy's approvers do not apply to it.
+`ApprovalReviewer` lets a second model approve low-risk calls that need approval. A call it approves never asks a person: the run's approval cards are only shown for the calls still undecided once the run's other deferred-call handlers had their say, and a call they decided is recorded with what decided it, `ApprovalRequest.actor`, e.g. "Approved · run_sql by ApprovalReviewer". Such a decision was made by the run itself, so the approval policy's `approvers` do not apply to it: if you restrict who may approve a tool, don't give the agent a handler that decides its calls, or have the handler leave them undecided. `AgentRunner` logs a warning when a run has both.
 
 ## Deny calls nobody answers
 
@@ -75,7 +75,7 @@ policy = ApprovalPolicy(["save_*", ApprovalRule("drop_table", timeout=60)], time
 runner = AgentRunner(agent, approval_policy=policy)
 ```
 
-The card says "Denied automatically if nobody decides within 10 minutes". Once the time is up the call is denied with a reason such as "Nobody decided within 10 min." and `actor="timeout"`, and the run goes on. This replaces the harness's `DenyUnanswered`, which never fires while panel-agents waits for a person.
+The card says "Denied automatically if nobody decides within 10 minutes". Once the time is up the call is denied with a reason such as "Nobody decided within 10 minutes." and `actor="timeout"`, and the run goes on. The harness's `DenyUnanswered` does not fire while `AgentRunner` is waiting for a person, so the policy's timeout is how you get the same behaviour in an app.
 
 ## Compaction keeps the transcript
 

@@ -17,7 +17,7 @@ from panel.viewable import Viewer
 from .. import events as ev
 from ..capabilities import context_fraction
 from ..security import _escape_markdown
-from ..state import MessageState, ModelCallState, RunState, ToolCallState, _notes, _RunTreeTotals, _span_errors
+from ..state import MessageState, ModelCallState, RunState, ToolCallState, _latest_context, _notes, _RunTreeTotals, _span_errors
 from ._timeline import version_detail, version_label
 from .capability import ERROR_AT, WARNING_AT, context_label
 from .tool_call import _ARTIFACT_ICONS, _format_duration
@@ -306,9 +306,7 @@ class SpanView(Viewer):
         totals = _RunTreeTotals(tuple(runs))
         if totals.cached_share:
             meta.append(f"<span>{totals.cached_share:.0%} of input from cache</span>")
-        measured = [c for r in runs if (c := r.context_usage) is not None]
-        if measured:
-            context = max(measured, key=lambda c: c.timestamp)
+        if (context := _latest_context(runs)) is not None:
             fraction = context_fraction(context.data) or 0
             level = "error" if fraction >= ERROR_AT else "warning" if fraction >= WARNING_AT else ""
             meta.append(f'<span class="sv-context {level}">{escape(context_label(context))}</span>')

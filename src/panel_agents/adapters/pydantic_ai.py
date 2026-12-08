@@ -69,7 +69,7 @@ from .. import events as ev
 from ..actions import Action, ActionRegistry
 from ..capabilities import describe
 from ..context import _scope, current_run_id
-from ..policy import ApprovalPolicy
+from ..policy import ApprovalPolicy, _format_timeout
 from ..recording import _dump_event
 from .cassette import Cassette, CassetteError, Divergence, RecordedFailure, use_cassette
 from .model_trace import (
@@ -616,11 +616,11 @@ def _deciders(ctx: RunContext[Any], own: AbstractCapability[Any]) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _format_seconds(seconds: float) -> str:
-    if seconds < 90:
-        return f"{seconds:g} s"
-    minutes = seconds / 60
-    return f"{minutes:.0f} min" if minutes < 90 else f"{minutes / 60:.1f} h"
+_REQUESTS_TIMEOUT = 5
+
+
+def _request_id(message: Any) -> str | None:
+    return ((message.metadata or {}).get(_METADATA_KEY) or {}).get("request_id") if isinstance(message, ModelResponse) else None
 
 
 @dataclass
@@ -640,6 +640,12 @@ class _RunCapability(AbstractCapability[Any]):
     async def before_run(self, ctx: RunContext[Any]) -> None:
         deciders = _deciders(ctx, self)
         self.runner._stream.decider = deciders[0] if len(deciders) == 1 else "agent"
+        policy = self.runner.approval_policy
+        if deciders and policy is not None and any(rule.approvers is not None for rule in policy.rules):
+            _log.warning(
+                "%s decide deferred tool calls before AgentRunner does, without the approval policy's approvers check.",
+                ", ".join(deciders),
+            )
 
     def _record(self, sent: list[Any], response: ModelResponse) -> _CompactionEvent | None:
         known = self._sent if self._sent is not None else self.prior
@@ -662,8 +668,8 @@ class _RunCapability(AbstractCapability[Any]):
         """The messages this run added to ``messages``, its final history, as they were before any compaction."""
         if not self.compacted:
             return list(messages[len(self.prior):])
-        last = self.made[-1] if self.made else None
-        end = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is last), None)
+        last = _request_id(self.made[-1]) if self.made else None
+        end = next((i for i in range(len(messages) - 1, -1, -1) if last is not None and _request_id(messages[i]) == last), None)
         return [*self.made, *messages[end + 1:]] if end is not None else list(self.made)
 
     async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -749,8 +755,8 @@ class _RunCapability(AbstractCapability[Any]):
             return None
         runner = self.runner
         # Cards are shown only for the calls still undecided here, so one a reviewer approved never asks a person.
-        await runner._show_approvals(requests.approvals)
-        decisions = await asyncio.gather(*(runner._decide(call.tool_call_id) for call in requests.approvals))
+        await runner._show_approvals(requests)
+        decisions = await asyncio.gather(*(runner._decide(call) for call in requests.approvals))
         approvals: dict[str, ToolApproved | ToolDenied] = {}
         for call, decision in zip(requests.approvals, decisions, strict=True):
             if not decision.approved:
@@ -814,7 +820,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     approval_policy: ApprovalPolicy | None = None
     decider: str = "agent"
     """Who decided approvals the runner did not put to a person: the run's one other deferred-call handler, if it has one."""
-    on_deferred: Any = None
+    requests_changed: asyncio.Condition = field(default_factory=asyncio.Condition)
 
     error: Exception | None = None
     _requested: dict[str, ev.ApprovalRequested] = field(default_factory=dict)
@@ -910,22 +916,27 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     async def handle_deferred_tool_requests(self, event: DeferredToolRequestsEvent) -> AsyncIterator[ev.Event]:
         # The requests are only shown once the run's deferred-call handlers had their say: see AgentRunner._show_approvals.
         for call in event.requests.approvals:
-            tool_def = self.tool_defs.get(call.tool_name)
-            args = self.validated_args.get(call.tool_call_id, call.args_as_dict())
-            rule = self.approval_policy.rule_for(call.tool_name, args) if self.approval_policy else None
-            guardrail = (event.requests.metadata.get(call.tool_call_id) or {}).get(_GUARDRAIL_KEY)
-            self._requested[call.tool_call_id] = self._stamp(ev.ApprovalRequested(
-                tool_call_id=call.tool_call_id, tool_name=call.tool_name, args=args,
-                schema=tool_def.parameters_json_schema if tool_def else None,
-                description=tool_def.description if tool_def else None,
-                labels=dict(rule.labels) if rule is not None and rule.labels else None,
-                reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
-                timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
-            ))
-        if self.on_deferred is not None:
-            self.on_deferred()
-        return
-        yield
+            self._requested[call.tool_call_id] = self.approval_request(call, event.requests.metadata)
+        async with self.requests_changed:
+            self.requests_changed.notify_all()
+        for call in event.requests.calls:
+            # Shown read-only until _QuestionCapability receives the call: an AskUser answerer may answer it first.
+            if (asked := _question_asked(event.requests, call, False)) is not None:
+                yield asked
+
+    def approval_request(self, call: ToolCallPart, metadata: dict[str, Any]) -> ev.ApprovalRequested:
+        tool_def = self.tool_defs.get(call.tool_name)
+        args = self.validated_args.get(call.tool_call_id, call.args_as_dict())
+        rule = self.approval_policy.rule_for(call.tool_name, args) if self.approval_policy else None
+        guardrail = (metadata.get(call.tool_call_id) or {}).get(_GUARDRAIL_KEY)
+        return self._stamp(ev.ApprovalRequested(
+            tool_call_id=call.tool_call_id, tool_name=call.tool_name, args=args,
+            schema=tool_def.parameters_json_schema if tool_def else None,
+            description=tool_def.description if tool_def else None,
+            labels=dict(rule.labels) if rule is not None and rule.labels else None,
+            reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
+            timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
+        ))
 
     async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[ev.Event]:
         # Calls another handler decided before the runner's own, e.g. ApprovalReviewer, are recorded with who decided.
@@ -1110,7 +1121,7 @@ class AgentRunner(param.Parameterized):
             self.transcript = list(self.messages)
         self._capability: _RunCapability | None = None
         self._stream: _PanelEventStream | None = None
-        self._requests_seen = asyncio.Event()
+        self._own_decision = False
         self._trace_listeners: list[ModelTraceRecorder] = []
         self._unsubscribe = self.state.subscribe(self._on_event)
         self.state._decision_check = self._refusal
@@ -1134,7 +1145,7 @@ class AgentRunner(param.Parameterized):
 
     def _refusal(self, request: ApprovalRequest, user: str | None, args: dict[str, Any] | None, approved: bool) -> str | None:
         policy = self.approval_policy
-        if policy is None:
+        if policy is None or self._own_decision:
             return None
         who = user or "This user"
         if not approved:
@@ -1224,28 +1235,49 @@ class AgentRunner(param.Parameterized):
             run_id = run.parent_run_id if run is not None else None
         return False
 
-    async def _show_approvals(self, calls: list[ToolCallPart]):
+    async def _show_approvals(self, requests: DeferredToolRequests):
         stream = self._stream
-        # The stream builds the requests from the DeferredToolRequestsEvent pydantic-ai emits before calling handlers.
-        await self._requests_seen.wait()
-        self._requests_seen.clear()
-        for call in calls:
-            if call.tool_call_id in stream._shown or (requested := stream._requested.get(call.tool_call_id)) is None:
+        # The stream builds the requests from the DeferredToolRequestsEvent pydantic-ai emits before calling handlers,
+        # once the events before it are applied, so each card follows its tool call.
+        ids = {call.tool_call_id for call in requests.approvals}
+        changed = stream.requests_changed
+        try:
+            async with changed:
+                await asyncio.wait_for(changed.wait_for(lambda: ids <= stream._requested.keys()), _REQUESTS_TIMEOUT)
+        except TimeoutError:
+            _log.warning("The stream did not report deferred tool calls %s in time; asking about them anyway.", sorted(ids - stream._requested.keys()))
+        for call in requests.approvals:
+            if call.tool_call_id in stream._shown:
                 continue
+            requested = stream._requested.get(call.tool_call_id) or stream.approval_request(call, requests.metadata)
             stream._shown.add(call.tool_call_id)
             self.state.apply(requested)
 
-    async def _decide(self, tool_call_id: str) -> ev.ApprovalResolved:
+    def _apply_own_decision(self, event: ev.ApprovalResolved):
+        # Decisions the run itself made (another handler, the timeout, a dead run) are not a person's, so no approvers check.
+        self._own_decision = True
+        try:
+            self.state.apply(event)
+        finally:
+            self._own_decision = False
+
+    async def _decide(self, call: ToolCallPart) -> ev.ApprovalResolved:
+        tool_call_id = call.tool_call_id
         request = self.state.approvals.get(tool_call_id)
-        timeout = request.timeout if request is not None else None
+        if request is not None:
+            timeout = request.timeout
+        elif self.approval_policy is not None:
+            timeout = self.approval_policy.timeout_for(call.tool_name, self._validated.get(tool_call_id, call.args_as_dict()))
+        else:
+            timeout = None
         if timeout is None:
             return await self._wait_for_decision(tool_call_id)
         try:
             return await asyncio.wait_for(self._wait_for_decision(tool_call_id), timeout)
         except TimeoutError:
-            reason = f"Nobody decided within {_format_seconds(timeout)}."
-            if request.status == "pending":
-                self.state.apply(ev.ApprovalResolved(
+            reason = f"Nobody decided within {_format_timeout(timeout)}."
+            if request is not None and request.status == "pending":
+                self._apply_own_decision(ev.ApprovalResolved(
                     tool_call_id=tool_call_id, approved=False, reason=reason, actor="timeout", run_id=request.run_id,
                 ))
             self._early.pop(tool_call_id, None)
@@ -1288,10 +1320,9 @@ class AgentRunner(param.Parameterized):
         stream = _PanelEventStream(
             run_id=run_id, thread_id=self.thread_id, agent_name=self.agent.name,
             input=prompt, tool_defs=self._tool_defs, validated_args=self._validated,
-            approval_policy=self.approval_policy, on_deferred=self._requests_seen.set,
+            approval_policy=self.approval_policy,
         )
         self._stream = stream
-        self._requests_seen.clear()
         model_prompt = prompt
         if self._notes and isinstance(prompt, str):
             model_prompt = "\n".join(f"[{note}]" for note in self._notes) + "\n\n" + prompt
@@ -1332,6 +1363,9 @@ class AgentRunner(param.Parameterized):
         if isinstance(event, ev.RunError):
             self._close(stream, event)
             return
+        if isinstance(event, ev.ApprovalResolved):
+            self._apply_own_decision(event)
+            return
         if isinstance(event, ev.RunFinished):
             self._close_questions(stream.run_id, _QUESTION_UNANSWERED)
         self.state.apply(event)
@@ -1347,7 +1381,7 @@ class AgentRunner(param.Parameterized):
         # Approvals of a dead run can no longer be acted on, so close them before the error.
         for request in list(self.state.pending_approvals):
             if request.run_id == stream.run_id:
-                self.state.apply(ev.ApprovalResolved(
+                self._apply_own_decision(ev.ApprovalResolved(
                     tool_call_id=request.tool_call_id, approved=False, reason=error.message, run_id=stream.run_id,
                 ))
         self._close_questions(stream.run_id, error.message)

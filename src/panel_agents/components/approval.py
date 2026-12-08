@@ -21,6 +21,7 @@ import param
 from panel.viewable import Viewable, Viewer
 
 from .._labels import APPROVAL_LABELS, Labels, _is_default, _lower, approval_labels
+from ..policy import _format_timeout
 from ..security import _escape_markdown, _plain_typography, inert_markdown
 from ..state import ApprovalRequest, QuestionRequest, RunState
 from ._schema_form import SchemaForm, infer_schema, resolve_schema
@@ -209,15 +210,6 @@ def _current_user() -> str | None:
         return pn.state.user
     except Exception:
         return None
-
-
-def _format_timeout(seconds: float | None) -> str:
-    if seconds is None:
-        return ""
-    if seconds < 90:
-        return f"{seconds:g} seconds"
-    minutes = seconds / 60
-    return f"{minutes:.0f} minutes" if minutes < 90 else f"{minutes / 60:.1f} hours"
 
 
 def _format_time(ts: float | None) -> str:

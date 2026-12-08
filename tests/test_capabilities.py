@@ -138,15 +138,14 @@ def test_replaying_a_recording_reproduces_reports_notices_and_decisions(tmp_path
     assert (request.status, request.actor, request.timeout) == ("approved", "ApprovalReviewer", 30)
 
 
-def test_a_decision_made_by_the_run_is_not_checked_against_the_policy():
+def test_an_actor_on_a_decision_does_not_bypass_the_policy():
     state = RunState(flush_interval=0)
     state._decision_check = lambda request, user, args, approved: "Only admins decide."
     state.apply(ev.RunStarted(run_id="r1"))
     state.apply(ev.ApprovalRequested(run_id="r1", tool_call_id="c1", tool_name="run_sql"))
     state.apply(ev.ApprovalResolved(run_id="r1", tool_call_id="c1", approved=True, user="mallory"))
-    assert state.approvals["c1"].status == "pending"
     state.apply(ev.ApprovalResolved(run_id="r1", tool_call_id="c1", approved=True, actor="ApprovalReviewer"))
-    assert (state.approvals["c1"].status, state.approvals["c1"].actor) == ("approved", "ApprovalReviewer")
+    assert state.approvals["c1"].status == "pending"
 
 
 # Policy
@@ -253,7 +252,7 @@ def test_approval_card_names_what_decided_and_shows_the_timeout():
     card, other = ApprovalCard(state.approvals["c1"], state), ApprovalCard(state.approvals["c2"], state)
     assert card._expires.visible and card._expires.object == "Denied automatically if nobody decides within 2 minutes."
     assert not other._expires.visible
-    state.apply(ev.ApprovalResolved(run_id="r1", tool_call_id="c1", approved=False, actor="timeout", reason="Nobody decided within 120 s."))
+    state.apply(ev.ApprovalResolved(run_id="r1", tool_call_id="c1", approved=False, actor="timeout", reason="Nobody decided within 2 minutes."))
     state.apply(ev.ApprovalResolved(run_id="r1", tool_call_id="c2", approved=True, actor="ApprovalReviewer"))
     text = str(card._layout.objects[0].objects[0].objects[1].object)
     assert "**run\\_sql** automatically at" in text

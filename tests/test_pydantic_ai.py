@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
@@ -9,6 +10,7 @@ import pytest
 pytest.importorskip("pydantic_ai")
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import CallDeferred, ModelRetry, ToolFailed
 from pydantic_ai.messages import (
     ModelRequest,
@@ -25,11 +27,12 @@ from pydantic_ai.models.function import (
     FunctionModel,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved
 
-from panel_agents import MessageState, Recorder, RunState, load_state
+from panel_agents import ApprovalPolicy, ApprovalRule, MessageState, Recorder, RunState, load_state
 from panel_agents import events as ev
-from panel_agents.adapters.pydantic_ai import AgentRunner, artifact_return, publish_artifact
+from panel_agents.adapters import pydantic_ai as pydantic_ai_adapter
+from panel_agents.adapters.pydantic_ai import AgentRunner, _PanelEventStream, artifact_return, publish_artifact
 
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
@@ -302,6 +305,71 @@ async def test_approval_resolved_before_handler_waits():
 
     runner.state.subscribe(callback)
     assert await runner.run("Clean up") == "Tool said: deleted 10 rows from sales"
+
+
+def two_round_agent(capabilities):
+    async def stream(messages, info):
+        n = sum(1 for m in messages if isinstance(m, ModelResponse))
+        if n < 2:
+            yield {0: DeltaToolCall(name="save", json_args=f'{{"x": {n + 1}}}', tool_call_id=f"c{n}")}
+        else:
+            yield "done"
+
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=capabilities)
+
+    @agent.tool_plain
+    def save(x: int) -> str:
+        return f"saved {x}"
+    return agent
+
+
+@dataclass
+class _ApproveFirst(AbstractCapability):
+    async def handle_deferred_tool_calls(self, ctx, *, requests):
+        ok = {c.tool_call_id: ToolApproved() for c in requests.approvals if c.args_as_dict()["x"] == 1}
+        return DeferredToolResults(approvals=ok) if ok else None
+
+
+async def test_a_later_approval_round_asks_after_another_handler_decided_an_earlier_one():
+    runner = make_runner(two_round_agent([_ApproveFirst()]), approval_policy=ApprovalPolicy(["save"], timeout=5))
+    resolve_on_request(runner.state, approved=True, user="ada")
+    assert await asyncio.wait_for(runner.run("go"), 5) == "done"
+    first, second = runner.state.approvals["c0"], runner.state.approvals["c1"]
+    assert (first.status, first.actor, first.user) == ("approved", "_ApproveFirst", None)
+    assert (second.status, second.actor, second.user) == ("approved", None, "ada")
+    assert runner.state.tool_calls["c1"].status == "success"
+
+
+async def test_the_policy_timeout_applies_to_a_call_without_a_card():
+    runner = make_runner(approval_agent(), approval_policy=ApprovalPolicy(["delete_rows"], timeout=0.05))
+    decision = await asyncio.wait_for(runner._decide(ToolCallPart("delete_rows", {"table": "t"}, tool_call_id="x")), 1)
+    assert (decision.approved, decision.actor, decision.reason) == (False, "timeout", "Nobody decided within 0.05 seconds.")
+
+
+async def test_a_call_the_stream_never_reported_still_gets_a_card(monkeypatch):
+    monkeypatch.setattr(pydantic_ai_adapter, "_REQUESTS_TIMEOUT", 0.05)
+    runner = make_runner(approval_agent(), approval_policy=ApprovalPolicy(["delete_rows"], timeout=30))
+    runner._stream = _PanelEventStream(run_id="r1", approval_policy=runner.approval_policy)
+    call = ToolCallPart("delete_rows", {"table": "t"}, tool_call_id="x")
+    await runner._show_approvals(DeferredToolRequests(approvals=[call]))
+    request = runner.state.approvals["x"]
+    assert (request.status, request.tool_name, request.timeout) == ("pending", "delete_rows", 30)
+
+
+async def test_only_the_runner_decides_without_the_approvers_check(caplog):
+    policy = ApprovalPolicy([ApprovalRule("save", approvers={"admin"})])
+    runner = make_runner(two_round_agent([_ApproveFirst()]), approval_policy=policy)
+    task = asyncio.ensure_future(runner.run("go"))
+    for _ in range(300):
+        if runner.state.pending_approvals:
+            break
+        await asyncio.sleep(0.01)
+    assert runner.state.approvals["c0"].actor == "_ApproveFirst"
+    assert "_ApproveFirst decide deferred tool calls before AgentRunner does" in caplog.text
+    runner.state.apply(ev.ApprovalResolved(tool_call_id="c1", approved=True, actor="SomeoneElse", run_id=runner.run_id))
+    assert runner.state.approvals["c1"].status == "pending"
+    runner.state.resolve_approval("c1", approved=True, user="admin")
+    assert await asyncio.wait_for(task, 5) == "done"
 
 
 async def test_cancel_while_awaiting_approval():

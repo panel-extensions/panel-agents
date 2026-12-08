@@ -98,11 +98,11 @@ def test_approval_statuses_name_the_reviewer_and_the_timeout(page):
 
     state.apply(ev.ApprovalResolved(run_id="r1", tool_call_id="safe", approved=True, actor="ApprovalReviewer"))
     state.apply(ev.ApprovalResolved(
-        run_id="r1", tool_call_id="slow", approved=False, actor="timeout", reason="Nobody decided within 120 s.",
+        run_id="r1", tool_call_id="slow", approved=False, actor="timeout", reason="Nobody decided within 2 minutes.",
     ))
     expect(page.get_by_text("Denied automatically if nobody decides within 2 minutes.")).to_have_count(1)
     expect(page.get_by_text("Approved", exact=True)).to_be_visible()
     expect(page.get_by_text("run_sql by ApprovalReviewer")).to_be_visible()
     expect(page.get_by_text("Denied", exact=True)).to_be_visible()
-    expect(page.get_by_text("“Nobody decided within 120 s.”")).to_be_visible()
+    expect(page.get_by_text("“Nobody decided within 2 minutes.”")).to_be_visible()
     expect(page.get_by_text("run_sql automatically")).to_be_visible()

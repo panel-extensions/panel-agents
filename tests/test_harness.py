@@ -257,7 +257,7 @@ async def test_nobody_answering_denies_the_call_after_the_timeout():
     for tool_call_id in ("safe", "risky"):
         request = runner.state.approvals[tool_call_id]
         assert (request.status, request.actor, request.timeout) == ("denied", "timeout", 0.2)
-        assert request.reason == "Nobody decided within 0.2 s."
+        assert request.reason == "Nobody decided within 0.2 seconds."
     assert runner.state.runs[runner.run_id].status == "finished"
 
 
