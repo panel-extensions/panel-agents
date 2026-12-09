@@ -465,3 +465,91 @@ def test_the_pill_is_tinted_with_the_theme_primary_and_its_menu_hangs_under_it(p
     reason = bogus.locator(".pa-model-reason")
     expect(reason).to_have_attribute("title", "bogus:model · Unavailable: Unknown model: bogus:model")
     assert reason.evaluate("(el) => getComputedStyle(el).whiteSpace") == "nowrap"
+
+
+# The element painted at the centre of the given element, looked up through every shadow root on the way.
+ON_TOP = """
+(el) => {
+  const r = el.getBoundingClientRect();
+  const [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) { break; }
+    hit = inner;
+  }
+  return el === hit || el.contains(hit);
+}
+"""
+
+
+def covered_picker(picker, header_styles):
+    """The picker in a header that is its own stacking context, under a later, higher one it opens over."""
+    import panel as pn
+    import panel_material_ui as pmui
+    header = pmui.Row(pn.Spacer(width=400), picker, styles=header_styles)
+    content = pn.pane.HTML(
+        "<p>Which genes with high expression are shared across the clusters?</p>",
+        sizing_mode="stretch_width", height=2000,
+        styles={"position": "relative", "z-index": "2", "background": "rgb(200, 30, 30)"},
+    )
+    return pmui.Column(header, content, sizing_mode="stretch_width")
+
+
+@pytest.mark.parametrize("header_styles", [
+    {"position": "relative", "z-index": "1"},
+    {"transform": "translateZ(0)", "isolation": "isolate"},
+], ids=["z-index", "transform"])
+def test_the_menu_paints_over_later_content_in_a_higher_stacking_context(page, header_styles):
+    picker = ModelPicker(models=["alpha-model", "beta-model"], actions=[{"label": "Manage models in Admin", "href": "#admin"}])
+    serve_component(page, covered_picker(picker, header_styles))
+    button = page.get_by_role("button", name="Model: alpha-model")
+    button.click()
+    listbox = page.get_by_role("listbox", name="Model")
+    expect(listbox).to_be_visible()
+    for item in [*listbox.get_by_role("option").all(), page.get_by_role("link", name="Manage models in Admin")]:
+        assert item.evaluate(ON_TOP)
+    pill, menu = button.bounding_box(), page.locator(".pa-model-popup").bounding_box()
+    assert 0 <= menu["y"] - (pill["y"] + pill["height"]) <= 8
+
+    page.keyboard.press("ArrowDown")
+    expect(listbox.get_by_role("option", name=re.compile("^beta-model"))).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(listbox).to_be_hidden()
+    expect(button).to_be_focused()
+
+    button.click()
+    expect(listbox).to_be_visible()
+    page.mouse.click(5, 300)
+    expect(listbox).to_be_hidden()
+
+
+def test_the_open_menu_follows_its_button_as_the_page_scrolls(page):
+    picker = ModelPicker(models=["alpha-model", "beta-model"])
+    serve_component(page, covered_picker(picker, {"position": "relative", "z-index": "1"}))
+    button = page.get_by_role("button", name="Model: alpha-model")
+    button.click()
+    popup = page.locator(".pa-model-popup")
+    expect(popup).to_be_visible()
+    page.mouse.wheel(0, 30)
+
+    def hangs_under_button():
+        pill, menu = button.bounding_box(), popup.bounding_box()
+        return pill["y"] < 0 and 0 <= menu["y"] - (pill["y"] + pill["height"]) <= 8
+
+    wait_until(lambda: page.evaluate("window.scrollY") > 0 and hangs_under_button(), page)
+
+
+def test_the_tooltip_paints_over_later_content_in_a_higher_stacking_context(page):
+    picker = ModelPicker(models=[ModelChoice("alpha-model", label="Alpha", description="Fast and cheap")])
+    serve_component(page, covered_picker(picker, {"position": "relative", "z-index": "1"}))
+    label = page.locator(".pa-model-fixed")
+    label.focus()
+    tip = page.locator(".pa-model-tip")
+    expect(tip).to_be_visible()
+    assert tip.evaluate("(el) => el.matches(':popover-open')")
+    label_box, box = label.bounding_box(), tip.bounding_box()
+    assert 0 <= box["y"] - (label_box["y"] + label_box["height"]) <= 8
+    # The tooltip lets the pointer through, so it takes it for the check of what is painted under it.
+    tip.evaluate("(el) => { el.style.pointerEvents = 'auto' }")
+    assert tip.evaluate(ON_TOP)

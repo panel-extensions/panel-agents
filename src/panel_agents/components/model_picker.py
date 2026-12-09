@@ -154,6 +154,46 @@ const composerBox = (el) => {
   return null
 }
 
+// Popovers render in the top layer, above every stacking context and transformed ancestor on the page,
+// while staying in the shadow root, so they keep its styles, the theme's variables and its event handling.
+const TOP_LAYER = typeof HTMLElement.prototype.showPopover === "function"
+
+const raise = (node) => { if (TOP_LAYER) { node.popover = "manual" } }
+
+const show = (node) => {
+  node.hidden = false
+  if (TOP_LAYER && node.isConnected && !node.matches(":popover-open")) { node.showPopover() }
+}
+
+const hide = (node) => {
+  if (TOP_LAYER && node.matches(":popover-open")) { node.hidePopover() }
+  node.hidden = true
+}
+
+// Fixed to the viewport, a popup follows its anchor as the page scrolls, resizes or reflows, in any scroller.
+const follow = (anchor, place, lost) => {
+  let frame = null
+  let last = null
+  const step = () => {
+    const r = anchor.getBoundingClientRect()
+    if (!anchor.isConnected || (!r.width && !r.height)) {
+      frame = null
+      lost()
+      return
+    }
+    const at = [r.left, r.top, r.width, r.height, window.innerWidth, window.innerHeight].join()
+    if (at !== last) {
+      if (last !== null) { place() }
+      last = at
+    }
+    frame = requestAnimationFrame(step)
+  }
+  return {
+    start() { if (frame === null) { last = null; step() } },
+    stop() { if (frame !== null) { cancelAnimationFrame(frame); frame = null } },
+  }
+}
+
 export function render({ model, el }) {
   const button = document.createElement("button")
   button.type = "button"
@@ -169,6 +209,7 @@ export function render({ model, el }) {
   const popup = document.createElement("div")
   popup.className = "pa-model-popup"
   popup.hidden = true
+  raise(popup)
   const list = document.createElement("div")
   list.className = "pa-model-list"
   list.setAttribute("role", "listbox")
@@ -191,18 +232,34 @@ export function render({ model, el }) {
   tip.id = `pa-model-tip-${Math.random().toString(36).slice(2)}`
   tip.setAttribute("role", "tooltip")
   tip.hidden = true
+  raise(tip)
   fixed.setAttribute("aria-describedby", tip.id)
   el.append(button, fixed, tip, popup)
 
+  const placeTip = () => {
+    const rect = fixed.getBoundingClientRect()
+    const { width, height } = tip.getBoundingClientRect()
+    tip.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`
+    // Above the label, or under it at the top of the window, e.g. in a header.
+    if (rect.top - 4 - height < 8) {
+      tip.style.top = `${rect.bottom + 4}px`
+      tip.style.bottom = ""
+    } else {
+      tip.style.top = ""
+      tip.style.bottom = `${window.innerHeight - rect.top + 4}px`
+    }
+  }
+  const hideTip = () => {
+    tipTracker.stop()
+    hide(tip)
+  }
+  const tipTracker = follow(fixed, placeTip, hideTip)
   const showTip = () => {
     if (fixed.hidden || !tip.textContent) { return }
-    const rect = fixed.getBoundingClientRect()
-    tip.hidden = false
-    const width = tip.getBoundingClientRect().width
-    tip.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`
-    tip.style.bottom = `${window.innerHeight - rect.top + 4}px`
+    show(tip)
+    placeTip()
+    tipTracker.start()
   }
-  const hideTip = () => { tip.hidden = true }
   fixed.addEventListener("mouseenter", showTip)
   fixed.addEventListener("mouseleave", () => { if (el.getRootNode().activeElement !== fixed) { hideTip() } })
   fixed.addEventListener("focus", showTip)
@@ -329,14 +386,14 @@ export function render({ model, el }) {
 
   const close = (refocus) => {
     if (popup.hidden) { return }
-    popup.hidden = true
+    tracker.stop()
+    hide(popup)
     button.setAttribute("aria-expanded", "false")
     if (refocus) { button.focus() }
   }
-  const open = () => {
+  const place = () => {
     const rect = button.getBoundingClientRect()
     const anchor = composerBox(el)?.getBoundingClientRect()
-    popup.hidden = false
     const { width, height } = popup.getBoundingClientRect()
     const pill = model.variant === "pill"
     let left = pill ? rect.right - width : (anchor ? anchor.left : rect.left)
@@ -350,6 +407,12 @@ export function render({ model, el }) {
       popup.style.top = ""
       popup.style.bottom = `${window.innerHeight - top}px`
     }
+  }
+  const tracker = follow(button, place, () => close(false))
+  const open = () => {
+    show(popup)
+    place()
+    tracker.start()
     button.setAttribute("aria-expanded", "true")
     const all = items()
     const target = all.find(i => i.getAttribute("aria-selected") === "true") || all.find(usable)
@@ -409,7 +472,11 @@ export function render({ model, el }) {
   })
   const outside = (e) => { if (!e.composedPath().includes(el)) { close(false) } }
   document.addEventListener("pointerdown", outside)
-  model.on("remove", () => document.removeEventListener("pointerdown", outside))
+  model.on("remove", () => {
+    document.removeEventListener("pointerdown", outside)
+    tracker.stop()
+    tipTracker.stop()
+  })
 
   update()
   model.on(["options", "value", "label", "actions", "variant"], update)
@@ -456,8 +523,10 @@ _MENU_CSS = """
   color: var(--pa-model-warning);
 }
 .pa-model-state svg { align-self: center; }
+/* Undoes the browser's centred, bordered box for a popover. */
+.pa-model-tip, .pa-model-popup { inset: auto; margin: 0; }
 .pa-model-tip {
-  position: fixed; z-index: 1500; max-width: 320px; padding: 4px 8px; box-sizing: border-box;
+  position: fixed; z-index: 1500; border: 0; overflow: visible; max-width: 320px; padding: 4px 8px; box-sizing: border-box;
   border-radius: var(--mui-shape-borderRadius, 4px); pointer-events: none; overflow-wrap: anywhere;
   background: var(--mui-palette-grey-700, rgba(97, 97, 97, 0.92)); color: var(--mui-palette-common-white, #fff);
   font: 500 0.6875rem/1.4 var(--mui-font-family, Roboto, sans-serif);
