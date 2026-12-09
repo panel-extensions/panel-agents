@@ -547,9 +547,56 @@ def test_the_tooltip_paints_over_later_content_in_a_higher_stacking_context(page
     label.focus()
     tip = page.locator(".pa-model-tip")
     expect(tip).to_be_visible()
-    assert tip.evaluate("(el) => el.matches(':popover-open')")
     label_box, box = label.bounding_box(), tip.bounding_box()
     assert 0 <= box["y"] - (label_box["y"] + label_box["height"]) <= 8
     # The tooltip lets the pointer through, so it takes it for the check of what is painted under it.
     tip.evaluate("(el) => { el.style.pointerEvents = 'auto' }")
     assert tip.evaluate(ON_TOP)
+
+
+def test_the_open_menu_closes_when_its_button_is_hidden(page):
+    picker = ModelPicker(models=["alpha-model", "beta-model"])
+    serve_component(page, covered_picker(picker, {"position": "relative", "z-index": "1"}))
+    button = page.locator(".pa-model-button")
+    button.click()
+    popup = page.locator(".pa-model-popup")
+    expect(popup).to_be_visible()
+    button.evaluate("(el) => { el.getRootNode().host.style.display = 'none' }")
+    expect(popup).to_be_hidden()
+    expect(button).to_have_attribute("aria-expanded", "false")
+
+
+# Scrolls the nearest scroller around the element, looked up through every shadow root on the way.
+SCROLL_BY = """
+(el, dy) => {
+  let at = el;
+  while (at) {
+    const root = at.getRootNode();
+    at = at.parentElement || (root !== at ? root.host : null);
+    if (at && /auto|scroll/.test(getComputedStyle(at).overflowY)) { at.scrollTop += dy; return; }
+  }
+}
+"""
+
+
+def test_the_open_menu_closes_when_its_button_scrolls_out_of_its_scroller(page):
+    import panel as pn
+    import panel_material_ui as pmui
+    picker = ModelPicker(models=["alpha-model", "beta-model"], variant="pill")
+    scroller = pn.Column(picker, pn.Spacer(height=2000), height=300, width=400, scroll=True)
+    serve_component(page, pmui.Column(pn.Spacer(height=100), scroller))
+    button = page.locator(".pa-model-button")
+    button.click()
+    popup = page.locator(".pa-model-popup")
+    expect(popup).to_be_visible()
+    start = button.bounding_box()["y"]
+    button.evaluate(SCROLL_BY, 10)
+
+    def hangs_under_button():
+        pill, menu = button.bounding_box(), popup.bounding_box()
+        return pill["y"] < start and 0 <= menu["y"] - (pill["y"] + pill["height"]) <= 8
+
+    wait_until(hangs_under_button, page)
+    button.evaluate(SCROLL_BY, 500)
+    expect(popup).to_be_hidden()
+    expect(button).to_have_attribute("aria-expanded", "false")

@@ -170,14 +170,33 @@ const hide = (node) => {
   node.hidden = true
 }
 
-// Fixed to the viewport, a popup follows its anchor as the page scrolls, resizes or reflows, in any scroller.
+// The ancestors that clip a node, across shadow roots, short of the page itself.
+const clippers = (node) => {
+  const found = []
+  let at = node
+  while (at) {
+    const root = at.getRootNode && at.getRootNode()
+    at = at.parentElement || (root && root !== at ? root.host : null)
+    if (!at || at === document.body || at === document.documentElement) { break }
+    if (/auto|scroll|hidden|clip/.test(getComputedStyle(at).overflow)) { found.push(at) }
+  }
+  return found
+}
+
+const outOf = (r, box) => r.bottom <= box.top || r.top >= box.bottom || r.right <= box.left || r.left >= box.right
+
+// Fixed to the viewport, a popup follows its anchor as the page scrolls, resizes or reflows, in any scroller,
+// and is lost once the anchor is removed, hidden or scrolled out of a scroller that clips it.
+// Scroll events don't cross shadow roots, so each scroller gets its own listener.
 const follow = (anchor, place, lost) => {
-  let frame = null
+  let active = false
   let last = null
-  const step = () => {
+  let clips = []
+  const check = () => {
+    if (!active) { return }
     const r = anchor.getBoundingClientRect()
-    if (!anchor.isConnected || (!r.width && !r.height)) {
-      frame = null
+    if (!anchor.isConnected || (!r.width && !r.height) || clips.some(c => outOf(r, c.getBoundingClientRect()))) {
+      stop()
       lost()
       return
     }
@@ -186,12 +205,30 @@ const follow = (anchor, place, lost) => {
       if (last !== null) { place() }
       last = at
     }
-    frame = requestAnimationFrame(step)
   }
-  return {
-    start() { if (frame === null) { last = null; step() } },
-    stop() { if (frame !== null) { cancelAnimationFrame(frame); frame = null } },
+  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(check) : null
+  const targets = () => [window, ...clips]
+  const start = () => {
+    if (active) { return }
+    active = true
+    last = null
+    clips = clippers(anchor)
+    for (const t of targets()) { t.addEventListener("scroll", check, { capture: true, passive: true }) }
+    window.addEventListener("resize", check)
+    if (observer) {
+      observer.observe(anchor)
+      observer.observe(document.documentElement)
+    }
+    check()
   }
+  const stop = () => {
+    if (!active) { return }
+    active = false
+    for (const t of targets()) { t.removeEventListener("scroll", check, { capture: true }) }
+    window.removeEventListener("resize", check)
+    if (observer) { observer.disconnect() }
+  }
+  return { start, stop }
 }
 
 export function render({ model, el }) {
