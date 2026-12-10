@@ -220,6 +220,15 @@ async def test_an_expired_token_without_a_refresh_token_requires_reauthorization
     assert (raised.value.reason, storage.discarded) == ("expired", "expired")
 
 
+async def test_a_disconnect_stops_a_provider_already_in_use(fake):
+    storage = grant(fake)
+    async with httpx2.AsyncClient(auth=provider(fake, storage)) as client:
+        assert (await client.get(f"{fake.origin}/mcp")).status_code == 200
+        await storage.discard_tokens("revoked")
+        with pytest.raises(ReauthorizationRequired):
+            await client.get(f"{fake.origin}/mcp")
+
+
 async def test_tokens_never_go_to_another_origin(fake):
     storage = grant(fake)
     with pytest.raises(ReauthorizationRequired) as raised:

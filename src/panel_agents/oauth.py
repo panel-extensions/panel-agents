@@ -205,7 +205,6 @@ class StoredOAuthProvider(OAuthClientProvider):
         self._storage = storage
         self._skew = refresh_skew
         self._timeout = refresh_timeout
-        self._loaded = False
 
     async def _load(self) -> None:
         context, storage = self.context, self._storage
@@ -213,7 +212,6 @@ class StoredOAuthProvider(OAuthClientProvider):
         context.client_info = await storage.get_client_info()
         expires = await storage.get_token_expiry()
         context.token_expiry_time = expires - self._skew if expires is not None else None
-        self._loaded = True
 
     async def _refreshed(self, response: httpx2.Response) -> None:
         if response.status_code in (400, 401):
@@ -222,7 +220,6 @@ class StoredOAuthProvider(OAuthClientProvider):
                 "The authorization was revoked or has expired; authorize again.", reason="revoked"
             )
         if not await self._handle_refresh_response(response):
-            self._loaded = False
             raise RefreshFailed(f"Refreshing the access token failed with HTTP {response.status_code}.")
 
     async def _auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -232,8 +229,9 @@ class StoredOAuthProvider(OAuthClientProvider):
                 reason="origin",
             )
         self.context.protocol_version = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
-        if not self._loaded:
-            await self._load()
+        # Read the grant for every request: a disconnect, or tokens another process
+        # refreshed, take effect at once rather than when the held token expires.
+        await self._load()
         rejected = False
         while True:
             if rejected or not self.context.is_token_valid():
