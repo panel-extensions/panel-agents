@@ -97,3 +97,15 @@ Requires the `pydantic-ai` extra.
 ## `panel_agents.mcp`
 
 Requires the `mcp` extra. `await create_server(source, *, deps=None, deps_factory=None, name=None, instructions=None, approval_policy=None, user=None, approval_secret=None) -> fastmcp.FastMCP` serves an `AgentRunner`, agent, toolset or `ActionRegistry` over MCP. `approval_secret` signs the approval state a client sends back, see [Serve an agent's tools over MCP](../how-to/mcp.md).
+
+## `panel_agents.oauth`
+
+Requires the `mcp` extra. Authenticates an MCP client with OAuth tokens the app stores for its users, see [Use stored OAuth tokens with MCP](../how-to/mcp-oauth.md).
+
+| Name | Description |
+|---|---|
+| `StoredOAuthProvider(server_url, storage, *, oauth_metadata=None, protected_resource_metadata=None, refresh_skew=60.0, refresh_timeout=15.0)` | The MCP SDK's `OAuthClientProvider` for a stored grant: refreshes once under the storage's lock and raises `ReauthorizationRequired` instead of authorizing. |
+| `GrantStorage` | The protocol it stores a grant through: the SDK's `TokenStorage` plus `get_token_expiry()`, `refresh_lock()` and `discard_tokens(reason)`. |
+| `InMemoryGrantStorage(tokens=None, client_info=None)` | A `GrantStorage` in memory for tests and single-process apps. |
+| `ReauthorizationRequired`, `RefreshFailed` | The user has to authorize again (`reason` is `"not_connected"`, `"expired"`, `"revoked"` or `"origin"`); a refresh failed but the grant is kept. |
+| `find_reauthorization(exc)`, `token_expiry(tokens)` | The `ReauthorizationRequired` inside an exception group or chain; when tokens expire, as a POSIX timestamp. |
