@@ -113,3 +113,11 @@ The docstrings of the public modules, generated from the source. The [API overvi
       show_root_heading: false
       show_source: false
       heading_level: 3
+
+## MCP OAuth
+
+::: panel_agents.oauth
+    options:
+      show_root_heading: false
+      show_source: false
+      heading_level: 3
