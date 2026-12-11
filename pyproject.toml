@@ -2,6 +2,11 @@
 requires = [
     "hatchling",
     "hatch-vcs",
+    # hatch_build.py compiles the component bundles against panel-material-ui's
+    # MaterialUIComponent._esm_externals; the pre-releases are named so pip picks them.
+    "panel >=1.11.3a0",
+    "panel-material-ui >=0.18.0rc2",
+    "packaging",
 ]
 build-backend = "hatchling.build"
 
@@ -9,8 +14,15 @@ build-backend = "hatchling.build"
 [tool.setuptools_scm]
 version_scheme = "post-release"
 
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/panel_agents"]
+artifacts = ["src/panel_agents/dist/**"]
+
+[tool.hatch.build.targets.sdist]
+artifacts = ["src/panel_agents/dist/**"]
 
 [project]
 name = "panel-agents"
@@ -38,10 +50,12 @@ classifiers = [
 ]
 
 dependencies = [
-    # panel-material-ui 0.17 needs Panel 1.11, as 1.10 pins it below 0.17.
+    # Compiled MaterialUIComponents (StepList, AnswerCard) need panel-material-ui 0.18's
+    # shared React/MUI bundle, and Panel 1.11.3a0 is the first release that allows 0.18.
+    "packaging",
     "pandas",
-    "panel >=1.11.0",
-    "panel-material-ui >=0.17.0rc1",
+    "panel >=1.11.3a0",
+    "panel-material-ui >=0.18.0rc2",
     "pydantic >=2.12",
 ]
 

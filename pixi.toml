@@ -4,15 +4,19 @@ channels = ["pyviz/label/dev", "conda-forge"]
 platforms = ["osx-arm64", "osx-64", "linux-64", "win-64"]
 
 [tasks]
+compile = "python scripts/compile_components.py"
 postinstall = "pip install --no-build-isolation --no-deps --disable-pip-version-check -e ."
 pre-commit-install = "pre-commit install"
 pre-commit-run = "pre-commit run -a"
 
 [dependencies]
 python = ">=3.12"
-# Panel 1.10 caps panel-material-ui below 0.17.
-panel = ">=1.11.0"
-panel-material-ui = ">=0.17.0rc1"
+# Compiled MaterialUIComponents need panel-material-ui 0.18's shared bundle and esbuild;
+# Panel 1.11.3a0 is the first release that allows panel-material-ui 0.18.
+esbuild = "==0.28.1"
+packaging = "*"
+panel = ">=1.11.3a0"
+panel-material-ui = ">=0.18.0rc2"
 pydantic = ">=2.12"
 pydantic-ai-slim = ">=2.60"
 pandas = "*"
@@ -33,8 +37,8 @@ platforms = ["linux-64", "osx-arm64"]
 
 [feature.floor.dependencies]
 python = "3.12.*"
-panel = "1.11.0.*"
-panel-material-ui = "0.17.0rc1.*"
+panel = "1.11.3a0.*"
+panel-material-ui = "0.18.0rc2.*"
 pydantic = "2.12.*"
 pydantic-ai-slim = "2.60.*"
 
@@ -61,9 +65,9 @@ fastmcp = ">=4.1,<5"
 pydantic-ai-harness = ">=0.66"
 
 [feature.test-unit-task.tasks]
-_install = "pip install --no-deps --disable-pip-version-check -e ."
-test = { cmd = "pytest", depends-on = ["_install"] }
-test-coverage = { cmd = "pytest --cov=panel_agents --cov-report=xml --cov-report=term-missing", depends-on = ["_install"] }
+_install = "pip install --no-build-isolation --no-deps --disable-pip-version-check -e ."
+test = { cmd = "pytest", depends-on = ["_install", "compile"] }
+test-coverage = { cmd = "pytest --cov=panel_agents --cov-report=xml --cov-report=term-missing", depends-on = ["_install", "compile"] }
 
 [feature.test-ui]
 channels = ["microsoft"]
@@ -78,7 +82,7 @@ _install-ui = 'playwright install chromium'
 
 [feature.test-ui.tasks.test-ui]
 cmd = 'pytest ./tests/ --ui --browser chromium -n logical --dist loadgroup --reruns 3 --reruns-delay 10'
-depends-on = ["_install", "_install-ui"]
+depends-on = ["_install", "compile", "_install-ui"]
 
 [feature.build.dependencies]
 python-build = "*"
@@ -101,5 +105,5 @@ zensical = "*"
 mkdocstrings-python = "*"
 
 [feature.docs.tasks]
-docs-serve = "zensical serve"
-docs-build = "zensical build --clean --strict"
+docs-serve = { cmd = "zensical serve", depends-on = ["compile"] }
+docs-build = { cmd = "zensical build --clean --strict", depends-on = ["compile"] }
