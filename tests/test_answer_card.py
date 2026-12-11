@@ -1,7 +1,9 @@
 """Unit tests for AnswerCard, AnswerAction and formatting helpers."""
 
 import datetime as dt
+import sys
 
+import numpy as np
 import pandas as pd
 import panel_material_ui as pmui
 import pytest
@@ -28,6 +30,9 @@ from panel_agents.components.answer_card import (
         ("share_pct", "Share (%)"),
         ("GE", "GE"),
         ("usd", "Usd"),
+        ("", ""),
+        ("   ", ""),
+        ("___", "___"),
     ],
 )
 def test_humanize_column_names(name, label):
@@ -51,11 +56,40 @@ def test_humanize_column_names(name, label):
         (dt.datetime(2024, 1, 2), "day", "2024-01-02"),
         (dt.datetime(2024, 1, 2, 14, 30), "ts", "2024-01-02 14:30"),
         (dt.date(2024, 1, 2), "day", "2024-01-02"),
+        (np.int64(2024), "p_year", "2024"),
+        (np.int64(1234), "count", "1,234"),
+        (np.float64(12.5), "ratio", "12.5"),
+        (np.bool_(True), "flag", "True"),
         ("GE Wind", "t_manu", "GE Wind"),
     ],
 )
 def test_format_value(value, column, text):
     assert format_value(value, column) == text
+
+
+def test_format_value_fallbacks_and_custom_objects(monkeypatch):
+    class Unprintable:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+        def __repr__(self):
+            return "<unprintable>"
+
+    class PyDateTimeLike:
+        def to_pydatetime(self):
+            return dt.datetime(2024, 5, 6)
+
+    assert format_value(Unprintable()) == "<unprintable>"
+    assert format_value(PyDateTimeLike()) == "2024-05-06"
+
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    assert format_value(1234, "count") == "1,234"
+
+
+def test_table_html_handles_duplicate_columns_without_failing():
+    frame = pd.DataFrame([[1, 2]], columns=["a", "a"])
+    rendered = table_html(frame)
+    assert "<td>1</td><td>2</td>" in rendered
 
 
 def test_table_html_escapes_untrusted_content_and_truncates():
@@ -93,8 +127,8 @@ def test_frame_text_delimited_export():
 
 
 def test_answer_action_validation():
-    action = AnswerAction.coerce({"id": "refine", "label": "Refine", "icon": "edit_note"})
-    assert action.to_dict() == {"id": "refine", "label": "Refine", "icon": "edit_note"}
+    action = AnswerAction.coerce({"id": "refine", "label": "Refine", "icon": "edit_note", "tooltip": "Refine answer"})
+    assert action.to_dict() == {"id": "refine", "label": "Refine", "icon": "edit_note", "tooltip": "Refine answer"}
 
     with pytest.raises(ValueError, match="id"):
         AnswerAction(id="", label="Refine")
@@ -204,7 +238,12 @@ def test_answer_card_messages_are_server_gated():
     # Overflow menu dispatches tab, download, and custom action; ignores divider/out of bounds.
     comment_idx = next(i for i, item in enumerate(card._more_items) if isinstance(item, dict) and item.get("action") == "comment")
     sql_idx = next(i for i, item in enumerate(card._more_items) if isinstance(item, dict) and item.get("tab") == "sql")
+    download_idx = next(i for i, item in enumerate(card._more_items) if isinstance(item, dict) and item.get("do") == "download")
+    divider_idx = next(i for i, item in enumerate(card._more_items) if item is None)
+    card._handle_msg("not-a-dict")
     card._handle_msg({"type": "more", "index": sql_idx})
+    card._handle_msg({"type": "more", "index": download_idx})
+    card._handle_msg({"type": "more", "index": divider_idx})
     card._handle_msg({"type": "more", "index": comment_idx})
     card._handle_msg({"type": "more", "index": 999})
     card._handle_msg({"type": "more", "index": True})
@@ -222,6 +261,7 @@ def test_answer_card_messages_are_server_gated():
     ]
     assert sent == [
         {"type": "copy", "text": "a\n1\n2\n"},
+        {"type": "download", "text": "a\n1\n2\n", "filename": "sales_data.csv"},
         {"type": "download", "text": "a\n1\n2\n", "filename": "sales_data.csv"},
     ]
 
@@ -312,3 +352,35 @@ def test_answer_card_caption_and_tabs_set_later_are_kept_until_cleared():
     card.tabs = []
     assert card.caption == "2 rows"
     assert card.tabs == ["chart", "data", "sql"]
+
+
+def test_answer_card_without_data_handles_copy_download_and_tab_resets():
+    card = AnswerCard(object=pmui.Typography("Note"), title="Summary", sql="SELECT 1")
+    sent = []
+    card._send_msg = lambda msg: sent.append(msg)  # type: ignore[method-assign]
+
+    assert card._has_data is False
+    assert card.tabs == ["chart", "sql"]
+
+    # Copy still replies so the browser promise settles; download stays silent.
+    card._handle_msg({"type": "copy"})
+    card._send_download()
+    assert sent == [{"type": "copy", "text": None}]
+
+    # Switching to an unoffered tab snaps back to the first tab.
+    card.tab = "data"
+    assert card.tab == "chart"
+
+    # Dropping the active tab's backing content falls back to kind.
+    card.show_tab("sql")
+    assert card.tab == "sql"
+    card.sql = ""
+    assert card.tabs == ["chart"]
+    assert card.tab == "chart"
+
+    # Updating more_actions (including None dividers) rebuilds the overflow menu.
+    card.more_actions = [AnswerAction("pin", "Pin"), None, AnswerAction("delete", "Delete")]
+    assert None in card._more_items
+    labels = [item["label"] for item in card._more_items if isinstance(item, dict)]
+    assert "Pin" in labels
+    assert "Delete" in labels

@@ -64,3 +64,19 @@ def test_notebook_and_comm_urls_are_untouched(bundle_url, doc):
     bundle_url(f"./{BUNDLE}", base_url="/app/", root="/app/")
 
     assert CompiledComponent._shared_bundle_url(doc, object()) == f"./{BUNDLE}"
+
+
+def test_missing_bundle_warns_once(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(CompiledComponent, "_warned_missing", False)
+    missing = tmp_path / "DoesNotExist.bundle.js"
+
+    with caplog.at_level("WARNING", logger="panel_agents.components._compiled"):
+        class _FirstMissing(CompiledComponent):
+            _bundle = missing
+
+        class _SecondMissing(CompiledComponent):
+            _bundle = missing
+
+    warnings = [r for r in caplog.records if "compiled component bundles are missing" in r.message]
+    assert len(warnings) == 1
+    assert str(missing) in warnings[0].message
