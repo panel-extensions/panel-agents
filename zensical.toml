@@ -12,6 +12,7 @@ nav = [
   {"Getting Started" = "getting-started.md"},
   {"How-to" = [
     {"Arrange the Chat" = "how-to/chat.md"},
+    {"Show Steps and Answer Cards" = "how-to/run-ui.md"},
     {"Dock an Agent Beside an App" = "how-to/agent-drawer.md"},
     {"Require Approval" = "how-to/approvals.md"},
     {"Show Guardrails" = "how-to/guardrails.md"},

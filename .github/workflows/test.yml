@@ -75,6 +75,8 @@ jobs:
               - 'src/**'
               - 'tests/**'
               - 'examples/**'
+              - 'hatch_build.py'
+              - 'scripts/compile_components.py'
               - 'pyproject.toml'
               - '.github/workflows/ci.yaml'
               - 'pixi.toml'
