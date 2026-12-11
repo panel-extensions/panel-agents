@@ -481,14 +481,24 @@ def test_answer_card_preview_rows_expand_collapse_and_threshold():
     assert card._data_html.count("<tr>") == 11
     assert card._data_footer == "Showing 10 of 2,000 rows"
 
-    # Updating preview_rows or max_rows refreshes the rendered table, and preview_rows stays Python-only.
+    # Updating preview_rows or max_rows refreshes the rendered table, clears it lazily off-tab,
+    # ignores cards without data, and keeps preview_rows Python-only.
     card.preview_rows = 15
     assert card._data_html.count("<tr>") == 16
     assert card._data_footer == "Showing 15 of 2,000 rows"
+    card.show_tab("chart")
+    card.preview_rows = 8
+    assert card._data_html == ""
+    card.show_tab("data")
+    assert card._data_html.count("<tr>") == 9
     card.max_rows = 20
     card.data_expanded = True
     assert card._data_html.count("<tr>") == 21
     assert card._data_footer == "Showing 20 of 2,000 rows"
+
+    empty = AnswerCard(object=pmui.Typography("Only view"))
+    empty.preview_rows = 5
+    assert empty._data_html == ""
 
     model = card.get_root()
     props = model.data.properties_with_values()

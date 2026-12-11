@@ -648,8 +648,6 @@ class AnswerCard(CompiledComponent):
             self.tab = name
 
     def _render_data(self) -> dict[str, t.Any]:
-        if self._frame is None:
-            return {"_data_html": "", "_data_footer": "", "_data_can_expand": False}
         total = len(self._frame)
         limit, can_expand = _preview_plan(
             total, self.preview_rows, self.max_rows, expanded=self.data_expanded

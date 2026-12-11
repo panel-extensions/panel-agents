@@ -444,25 +444,21 @@ class ToolCallCard(Viewer):
             self._result_section.visible = False
             return
         if (output_format(result)[0] == "table" or _is_records(result)) and self.max_items > self.preview_rows + _PREVIEW_SLOP:
-            try:
-                total = len(result)
-            except TypeError:
-                total = None
-            if total is not None:
-                cap = min(MAX_ROWS, self.max_items)
-                trimmed = result.head(cap) if hasattr(result, "head") else result[:cap]
-                self._result.objects = [
-                    render_output(
-                        trimmed,
-                        max_lines=self.max_lines,
-                        preview_rows=self.preview_rows,
-                        max_rows=cap,
-                        total_rows=total,
-                    )
-                ]
-                self._hint.object = ""
-                self._result_section.visible = True
-                return
+            total = len(result)
+            cap = min(MAX_ROWS, self.max_items)
+            trimmed = result.head(cap) if hasattr(result, "head") else result[:cap]
+            self._result.objects = [
+                render_output(
+                    trimmed,
+                    max_lines=self.max_lines,
+                    preview_rows=self.preview_rows,
+                    max_rows=cap,
+                    total_rows=total,
+                )
+            ]
+            self._hint.object = ""
+            self._result_section.visible = True
+            return
         value, hint = _truncate(result, self.max_chars, self.max_items)
         self._result.objects = [render_output(value, max_lines=self.max_lines, preview_rows=self.preview_rows)]
         self._hint.object = f'<div class="tc-hint">{escape(hint)}</div>' if hint else ""

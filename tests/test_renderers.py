@@ -86,6 +86,8 @@ def test_code_fence_outlasts_backticks_in_the_text():
 
 
 def test_render_output_paths():
+    from panel_agents.components.renderers import _RENDERERS, register_renderer, render
+
     text = render_output("# Title\n\nbody")
     assert isinstance(text, pn.pane.Markdown) and text.disable_anchors
     code = render_output({"a": 1})
@@ -95,6 +97,20 @@ def test_render_output_paths():
     assert type(table) is pn.pane.DataFrame
     records = render_output([{"a": 1}, {"a": 2}])
     assert type(records) is pn.pane.DataFrame
+    direct_records = render([{"a": 1}, {"a": 2}])
+    assert type(direct_records) is pn.pane.DataFrame
+    scalar = render_output(3.5)
+    assert scalar.object == 3.5
+
+    class _Sentinel:
+        pass
+
+    snapshot = list(_RENDERERS)
+    try:
+        register_renderer(lambda v: pn.pane.Str("custom"), applies=lambda v: isinstance(v, _Sentinel))
+        assert render_output(_Sentinel()).object == "custom"
+    finally:
+        _RENDERERS[:] = snapshot
 
 
 def test_long_code_collapses_until_show_all():
