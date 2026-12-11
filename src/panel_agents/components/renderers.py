@@ -18,6 +18,7 @@ import panel as pn
 
 from ..artifacts.model import infer_kind
 from ..security import untrusted_markdown
+from .answer_card import MAX_ROWS, PREVIEW_ROWS, _preview_plan, _table_footer
 
 _CODE_KINDS = {"sql": "sql", "code": "python", "python": "python", "javascript": "javascript", "yaml": "yaml"}
 
@@ -437,19 +438,90 @@ def _collapsible_code(text: str, language: str, max_lines: int, **options):
     return pn.Column(pane, button, sizing_mode="stretch_width", margin=0)
 
 
-def render_output(value: Any, max_lines: int = 30, **options) -> pn.viewable.Viewable:
+def _collapsible_dataframe(
+    frame: Any,
+    preview_rows: int = PREVIEW_ROWS,
+    max_rows: int = MAX_ROWS,
+    *,
+    total_rows: int | None = None,
+    **options,
+) -> pn.viewable.Viewable:
+    actual_total = len(frame) if total_rows is None else total_rows
+    cap = min(len(frame), max_rows)
+    limit, can_expand = _preview_plan(len(frame), preview_rows, cap, expanded=False)
+    if not can_expand and actual_total <= cap:
+        return render(frame, kind="dataframe", **options)
+    import panel_material_ui as pmui
+
+    pane = render(frame.head(limit), kind="dataframe", **options)
+    expanded = [False]
+    caption = pmui.Typography(
+        _table_footer(limit, actual_total),
+        variant="caption",
+        margin=0,
+        sx={"color": "text.secondary"},
+    )
+    controls: list[Any] = [caption]
+    if can_expand:
+        button = pmui.Button(
+            label="Show more",
+            variant="text",
+            size="small",
+            margin=0,
+            sx={"textTransform": "none", "minWidth": 0, "py": 0, "px": 0.75, "fontSize": "0.75rem"},
+        )
+
+        def toggle(_):
+            expanded[0] = not expanded[0]
+            shown = cap if expanded[0] else limit
+            pane.object = frame.head(shown)
+            caption.object = _table_footer(shown, actual_total)
+            button.label = "Show less" if expanded[0] else "Show more"
+
+        button.on_click(toggle)
+        controls.append(button)
+    footer = pmui.Row(*controls, margin=(4, 0, 0, 0), styles={"align-items": "center", "gap": "8px"})
+    return pn.Column(pane, footer, sizing_mode="stretch_width", margin=0)
+
+
+def render_output(
+    value: Any,
+    max_lines: int = 30,
+    preview_rows: int = PREVIEW_ROWS,
+    max_rows: int = MAX_ROWS,
+    *,
+    total_rows: int | None = None,
+    **options,
+) -> pn.viewable.Viewable:
     """
     Render a tool result compactly: structured values and code as
     highlighted code blocks showing at most ``max_lines`` lines until
     expanded, text as inert Markdown with headings at body size, and
-    DataFrames as tables. Renderers registered for a type or predicate
-    take precedence.
+    DataFrames as short table previews with an in-place Show more toggle.
+    Renderers registered for a type or predicate take precedence.
     """
-    if any(r.applies is not None and r.applies(value) for r in _RENDERERS):
+    custom = next((r for r in _RENDERERS if r.applies is not None and r.applies(value)), None)
+    if custom is not None:
+        if custom.func is _render_records:
+            import pandas as pd
+
+            return _collapsible_dataframe(
+                pd.DataFrame.from_records(value),
+                preview_rows=preview_rows,
+                max_rows=max_rows,
+                total_rows=total_rows,
+                **options,
+            )
         return render(value, **options)
     fmt, content = output_format(value)
     if fmt == "table":
-        return render(content, kind="dataframe", **options)
+        return _collapsible_dataframe(
+            content,
+            preview_rows=preview_rows,
+            max_rows=max_rows,
+            total_rows=total_rows,
+            **options,
+        )
     if fmt == "object":
         return render(content, **options)
     if fmt == "text":

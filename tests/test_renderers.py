@@ -131,3 +131,37 @@ def test_code_and_table_renderers_size_to_content():
 
     wide = render(pd.DataFrame({f"c{i}": [i] for i in range(8)}), kind="table")
     assert isinstance(wide, pn.widgets.Tabulator) and wide.layout != "fit_columns"
+
+
+def test_render_output_table_previews_short_rows_and_toggles():
+    small = render_output(pd.DataFrame({"a": range(12)}))
+    assert type(small) is pn.pane.DataFrame
+    assert len(small.object) == 12
+
+    column = render_output(pd.DataFrame({"a": range(80)}))
+    pane, footer = column.objects
+    caption, button = footer.objects
+    assert type(pane) is pn.pane.DataFrame
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 80 rows"
+    assert button.label == "Show more"
+
+    button.clicks += 1
+    assert len(pane.object) == 50
+    assert caption.object == "Showing 50 of 80 rows"
+    assert button.label == "Show less"
+
+    button.clicks += 1
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 80 rows"
+    assert button.label == "Show more"
+
+    rec_col = render_output([{"a": i} for i in range(25)])
+    rec_pane, rec_footer = rec_col.objects
+    rec_caption, rec_button = rec_footer.objects
+    assert len(rec_pane.object) == 10
+    assert rec_caption.object == "Showing 10 of 25 rows"
+    rec_button.clicks += 1
+    assert len(rec_pane.object) == 25
+    assert rec_caption.object == "25 rows"
+    assert rec_button.label == "Show less"

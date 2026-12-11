@@ -452,3 +452,23 @@ def test_the_chat_keeps_deciding_which_messages_are_visible():
     assert not message.visible
     state.apply(ev.TextMessageContent(message_id="a", delta="Hi", run_id="r1"))
     assert message.visible
+
+
+def test_inline_table_artifact_cell_uses_short_page_size():
+    state = RunState(flush_interval=0)
+    state.apply_many([
+        ev.RunStarted(run_id="r1"),
+        ev.ArtifactPublished(
+            artifact_id="big",
+            kind="table",
+            title="big",
+            value=pd.DataFrame({"x": range(50)}),
+            run_id="r1",
+        ),
+        ev.RunFinished(run_id="r1"),
+    ])
+    cell = ArtifactCell(state.artifacts["big"])
+    table = cell._body.objects[0]
+    assert isinstance(table, pn.widgets.Tabulator)
+    assert table.page_size == 10
+    assert table.pagination == "local"

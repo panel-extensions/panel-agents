@@ -297,3 +297,63 @@ def test_answer_card_compact_switches_tabs_via_overflow_menu(page):
     page.locator(".pa-answer-card-more").click()
     page.get_by_role("menuitem", name="Show SQL").click()
     expect(page.locator("pre.pa-sql")).to_contain_text("SELECT")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_answer_card_data_preview_expands_survives_rerender_and_collapses(page, theme):
+    page.emulate_media(color_scheme=theme)
+    large = AnswerCard(
+        object=pmui.Typography("Chart view", css_classes=["preview-chart-body"]),
+        title="Sales breakdown",
+        kind="chart",
+        data=pd.DataFrame({"rank": range(1, 1235), "amount": [i * 10 for i in range(1, 1235)]}),
+        css_classes=["pa-answer-card", "card-large"],
+    )
+    second = AnswerCard(
+        kind="data",
+        title="Second card",
+        data=pd.DataFrame({"rank": range(1, 40)}),
+        css_classes=["pa-answer-card", "card-second"],
+    )
+    small = AnswerCard(
+        kind="data",
+        title="Twelve rows",
+        data=pd.DataFrame({"rank": range(1, 13)}),
+        css_classes=["pa-answer-card", "card-small"],
+    )
+    serve_component(page, pmui.Page(main=[large, second, small], dark_theme=(theme == "dark")))
+
+    # Small card (<= preview_rows + 2) shows all 12 rows without a Show more button.
+    small_el = page.locator(".card-small")
+    expect(small_el.locator(".pa-answer-table tbody tr")).to_have_count(12)
+    expect(small_el.locator(".pa-answer-table-foot-text")).to_have_text("12 rows")
+    expect(small_el.locator(".pa-answer-table-toggle")).to_have_count(0)
+
+    # Large card opens Data tab at 10 rows with footer and Show more button.
+    large_el = page.locator(".card-large")
+    large_el.get_by_role("button", name="Data", exact=True).click()
+    expect(large_el.locator(".pa-answer-table tbody tr")).to_have_count(10)
+    expect(large_el.locator(".pa-answer-table-foot-text")).to_have_text("Showing 10 of 1,234 rows")
+    toggle = large_el.locator(".pa-answer-table-toggle")
+    expect(toggle).to_have_text("Show more")
+
+    # Expanding in place reveals up to max_rows (50) and leaves sibling cards collapsed.
+    toggle.click()
+    expect(large_el.locator(".pa-answer-table tbody tr")).to_have_count(50)
+    expect(large_el.locator(".pa-answer-table-foot-text")).to_have_text("Showing 50 of 1,234 rows")
+    expect(toggle).to_have_text("Show less")
+    expect(page.locator(".card-second .pa-answer-table tbody tr")).to_have_count(10)
+    expect(page.locator(".card-second .pa-answer-table-toggle")).to_have_text("Show more")
+
+    # Expanded state survives switching tabs and re-rendering the card.
+    large_el.get_by_role("button", name="Chart", exact=True).click()
+    expect(large_el.locator(".preview-chart-body")).to_be_visible()
+    large_el.get_by_role("button", name="Data", exact=True).click()
+    expect(large_el.locator(".pa-answer-table tbody tr")).to_have_count(50)
+    expect(toggle).to_have_text("Show less")
+
+    # Collapsing returns to 10 rows.
+    toggle.click()
+    expect(large_el.locator(".pa-answer-table tbody tr")).to_have_count(10)
+    expect(large_el.locator(".pa-answer-table-foot-text")).to_have_text("Showing 10 of 1,234 rows")
+    expect(toggle).to_have_text("Show more")

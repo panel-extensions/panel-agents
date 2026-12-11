@@ -172,6 +172,32 @@ def test_large_dataframe_result_is_truncated(state):
     assert "10 of 50 rows" in card._hint.object
 
 
+def test_dataframe_and_records_results_default_to_short_preview_with_toggle(state):
+    card = ToolCallCard(start(state), state=state)
+    finish(state, pd.DataFrame({"a": range(120)}))
+    pane, footer = card._result[0].objects
+    caption, button = footer.objects
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 120 rows"
+    assert button.label == "Show more"
+    assert card._hint.object == ""
+
+    button.clicks += 1
+    assert len(pane.object) == 50
+    assert caption.object == "Showing 50 of 120 rows"
+    assert button.label == "Show less"
+
+    rec_card = ToolCallCard(start(state, "t2"), state=state)
+    finish(state, [{"a": i} for i in range(30)], "t2")
+    rec_pane, rec_footer = rec_card._result[0].objects
+    rec_caption, rec_button = rec_footer.objects
+    assert len(rec_pane.object) == 10
+    assert rec_caption.object == "Showing 10 of 30 rows"
+    rec_button.clicks += 1
+    assert len(rec_pane.object) == 30
+    assert rec_caption.object == "30 rows"
+
+
 def test_dataframe_result_renders_styled_table(state):
     card = ToolCallCard(start(state), state=state)
     finish(state, pd.DataFrame({"a": [1, 2]}))
