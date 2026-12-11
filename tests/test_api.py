@@ -29,7 +29,8 @@ PUBLIC = {
     "panel_agents.components": [
         "AgentChat", "AgentDrawer", "AnswerAction", "AnswerCard", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell", "ArtifactPane",
         "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard", "ModelChoice", "ModelPicker", "Notice", "NoticeAction", "QuestionCard",
-        "RunTrace", "SchemaForm", "Snackbar", "SpanView", "StepItem", "StepList", "ToolCallCard", "approval_factory", "question_factory", "register_renderer", "render",
+        "RunTrace", "SchemaForm", "Snackbar", "SpanView", "StepItem", "StepList", "ToolCallCard", "approval_factory", "question_factory",
+        "register_renderer", "render",
     ],
     "panel_agents.events": [
         "ApprovalRequested", "ApprovalResolved", "ArtifactApplied", "ArtifactPublished", "ArtifactVersionsDropped",

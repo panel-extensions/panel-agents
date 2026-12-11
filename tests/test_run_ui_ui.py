@@ -214,6 +214,42 @@ def test_answer_card_tabs_actions_and_xss_safety(page, theme):
     assert page.evaluate("window.__xss || null") is None
 
 
+def test_answer_card_on_a_phone_reaches_every_tab_from_the_menu(page):
+    page.set_viewport_size({"width": 390, "height": 800})
+    card = AnswerCard(
+        object=pmui.Typography("Chart body", css_classes=["test-chart-body"]),
+        title="Revenue",
+        data=pd.DataFrame({"region": ["EMEA"], "revenue_usd": [100]}),
+        sql="SELECT region FROM sales",
+    )
+    serve_component(page, pmui.Page(main=[card]))
+
+    expect(page.locator(".test-chart-body")).to_be_visible()
+    expect(page.locator(".pa-answer-card-tabs")).to_have_count(0)
+    expect(page.locator(".pa-answer-card-copy")).to_have_count(0)
+
+    more = page.locator(".pa-answer-card-more")
+    labels = page.get_by_role("menuitem").locator(".MuiListItemText-root")
+    more.click()
+    expect(labels).to_have_text(["Show chart", "Show data", "Show SQL", "Copy data", "Download CSV"])
+    page.get_by_role("menuitem", name="Show SQL").click()
+    expect(page.locator("pre.pa-sql")).to_contain_text("SELECT")
+
+    more.click()
+    page.get_by_role("menuitem", name="Show data").click()
+    expect(page.locator(".pa-answer-table")).to_contain_text("EMEA")
+
+    more.click()
+    page.get_by_role("menuitem", name="Show chart").click()
+    expect(page.locator(".test-chart-body")).to_be_visible()
+    wait_until(lambda: card.tab == "chart", page)
+
+    page.set_viewport_size({"width": 1000, "height": 800})
+    expect(page.locator(".pa-answer-card-tabs")).to_be_visible()
+    more.click()
+    expect(labels).to_have_text(["Show SQL", "Download CSV"])
+
+
 def test_snackbar_shows_runs_action_and_dismisses(page):
     clicked = []
     bar = Snackbar(duration=0)

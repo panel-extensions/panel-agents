@@ -1,10 +1,13 @@
 """Unit tests for StepList, StepItem, Notice and NoticeAction."""
 
+import pathlib
+import re
 import time
 
 import pytest
 
 from panel_agents import Notice, NoticeAction, StepItem, StepList
+from panel_agents import events as ev
 
 
 def test_step_item_coercion_and_serialization():
@@ -31,9 +34,8 @@ def test_step_item_coercion_and_serialization():
         "action_label": "View SQL",
     }
 
-    # Dict coercion also accepts FlowDash-style title/seconds/sql aliases.
     from_dict = StepItem.coerce(
-        {"id": "s2", "title": "Loaded data", "status": "failed", "seconds": 0.4, "sql": "SELECT 1", "error": "boom"}
+        {"id": "s2", "label": "Loaded data", "status": "failed", "duration": 0.4, "code": "SELECT 1", "error": "boom"}
     )
     assert from_dict.label == "Loaded data"
     assert from_dict.duration == 0.4
@@ -173,3 +175,38 @@ def test_invalid_or_unoffered_messages_are_dropped():
         view._handle_msg(msg)
 
     assert events == []
+
+
+def _docs_step_group():
+    text = (pathlib.Path(__file__).parents[1] / "docs" / "how-to" / "run-ui.md").read_text()
+    (block,) = [b for b in re.findall(r"```python\n(.*?)```", text, re.S) if "class StepListGroup" in b]
+    namespace: dict = {}
+    exec(block, namespace)
+    return namespace
+
+
+def test_docs_step_group_folds_agent_chat_calls_into_a_step_list():
+    namespace = _docs_step_group()
+    state, chat = namespace["state"], namespace["chat"]
+    state.flush_interval = 0
+    state.apply(ev.RunStarted(run_id="r1"))
+    for call_id, name, outcome in [("a", "read", "ok"), ("b", "list", "ok"), ("c", "check", None)]:
+        state.apply_many([
+            ev.ToolCallStart(tool_call_id=call_id, tool_name=name, run_id="r1", timestamp=100.0),
+            ev.ToolCallArgs(tool_call_id=call_id, delta="{}", run_id="r1"),
+            ev.ToolCallEnd(tool_call_id=call_id, run_id="r1"),
+        ])
+        if outcome is not None:
+            state.apply(ev.ToolCallResult(tool_call_id=call_id, content=outcome, run_id="r1", timestamp=101.0))
+
+    (row,) = [g for g in chat._groups.values() if g.message in chat.feed.objects]
+    assert isinstance(row, namespace["StepListGroup"])
+    assert row.expanded is False
+    steps = row.steps
+    assert steps.summary == "2 steps"
+    assert steps.status == "success"
+    assert [(s.id, s.label, s.status, s.duration) for s in steps.steps] == [
+        ("a", "read", "success", 1.0),
+        ("b", "list", "success", 1.0),
+    ]
+    assert not any(chat._messages[id(state.tool_calls[c])].visible for c in "ab")

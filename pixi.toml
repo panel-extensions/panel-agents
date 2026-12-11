@@ -14,7 +14,6 @@ python = ">=3.12"
 # Compiled MaterialUIComponents need panel-material-ui 0.18's shared bundle and esbuild;
 # Panel 1.11.3a0 is the first release that allows panel-material-ui 0.18.
 esbuild = "==0.28.1"
-packaging = "*"
 panel = ">=1.11.3a0"
 panel-material-ui = ">=0.18.0rc2"
 pydantic = ">=2.12"

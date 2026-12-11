@@ -11,15 +11,8 @@ const ICON_FONT = {
   direction: "ltr", fontFeatureSettings: "'liga'", WebkitFontSmoothing: "antialiased",
 }
 
-const TABS = {
-  chart: ["Chart", "bar_chart"],
-  number: ["Number", "pin"],
-  data: ["Data", "table_rows"],
-  text: ["Answer", "article"],
-  code: ["Code", "code"],
-  sql: ["SQL", "code"],
-}
-
+// Matches Material UI's "sm" breakpoint, below which the card is always compact.
+const PHONE_QUERY = "(max-width: 599.95px)"
 const COPY_TIMEOUT = 10000
 const DESCRIPTION_DELAY = 1000
 
@@ -87,7 +80,37 @@ function fill(view) {
   }
 }
 
-function MoreMenu({items, onAction}) {
+function usePhone() {
+  const [phone, setPhone] = useState(() => window.matchMedia(PHONE_QUERY).matches)
+  useEffect(() => {
+    const query = window.matchMedia(PHONE_QUERY)
+    const update = () => setPhone(query.matches)
+    update()
+    query.addEventListener("change", update)
+    return () => query.removeEventListener("change", update)
+  }, [])
+  return phone
+}
+
+// Keeps each item's index into the full list, which is what Python resolves.
+function menuEntries(items, narrow) {
+  const entries = []
+  items.forEach((item, index) => {
+    if (item?.when && (item.when === "narrow") !== narrow) {
+      return
+    }
+    if (item == null && (!entries.length || entries[entries.length - 1].item == null)) {
+      return
+    }
+    entries.push({item, index})
+  })
+  while (entries.length && entries[entries.length - 1].item == null) {
+    entries.pop()
+  }
+  return entries
+}
+
+function MoreMenu({entries, onAction}) {
   const [anchor, setAnchor] = useState(null)
   return (
     <>
@@ -106,7 +129,7 @@ function MoreMenu({items, onAction}) {
         </Button>
       </Tip>
       <Menu anchorEl={anchor} open={Boolean(anchor)} onClose={() => setAnchor(null)}>
-        {items.map((item, index) => (item == null ? (
+        {entries.map(({item, index}) => (item == null ? (
           <Divider key={index} />
         ) : (
           <MenuItem key={index} onClick={() => { setAnchor(null); onAction(index) }}>
@@ -153,6 +176,10 @@ export function render({model, view}) {
   const [statusLabel] = model.useState("status_label")
   const [actions] = model.useState("actions")
   const [more] = model.useState("_more_items")
+  const [tabMeta] = model.useState("_tab_meta")
+  const phone = usePhone()
+  const narrow = compact || phone
+  const moreEntries = menuEntries(more, narrow)
 
   const object = model.get_child("object")
   const footerView = model.get_child("footer_view")
@@ -231,7 +258,7 @@ export function render({model, view}) {
     }
   }
 
-  const kindInfo = TABS[kind] || TABS.chart
+  const kindInfo = tabMeta[kind] || tabMeta.chart
   const avatarIcon = icon || kindInfo[1]
   const ownTab = tab === kind
 
@@ -284,9 +311,9 @@ export function render({model, view}) {
     )
   }
 
-  const showTabs = tabs.length > 1 && !compact
+  const showTabs = tabs.length > 1 && !narrow
   const showFooter = Boolean(
-    primaryAction || statusLabel || model.footer_view || actions.length || (hasData && !compact) || more.length || model.overlay
+    primaryAction || statusLabel || model.footer_view || actions.length || (hasData && !narrow) || moreEntries.length || model.overlay
   )
 
   return (
@@ -325,7 +352,7 @@ export function render({model, view}) {
         </div>
         {showTabs && (
           <ToggleButtonGroup
-            className="pa-answer-card-tabs pa-answer-card-desktop"
+            className="pa-answer-card-tabs"
             exclusive
             size="small"
             value={tab}
@@ -333,7 +360,7 @@ export function render({model, view}) {
             sx={TABS_SX}
           >
             {tabs.map((key) => (
-              <ToggleButton key={key} value={key}>{(TABS[key] || [key])[0]}</ToggleButton>
+              <ToggleButton key={key} value={key}>{(tabMeta[key] || [key])[0]}</ToggleButton>
             ))}
           </ToggleButtonGroup>
         )}
@@ -383,7 +410,7 @@ export function render({model, view}) {
           <Box sx={{flex: "1 1 auto"}} />
           {footerView}
           {actions.map((action) => (
-            compact && action.icon ? (
+            narrow && action.icon ? (
               <Tip key={action.id} title={action.tooltip || action.label}>
                 <Button
                   className="pa-answer-card-action"
@@ -412,11 +439,11 @@ export function render({model, view}) {
               </Button>
             )
           ))}
-          {hasData && !compact && (
+          {hasData && !narrow && (
             <>
               <Tip title="Copy data">
                 <Button
-                  className="pa-answer-card-copy pa-answer-card-desktop"
+                  className="pa-answer-card-copy"
                   aria-label="Copy data"
                   size="small"
                   variant="text"
@@ -428,7 +455,7 @@ export function render({model, view}) {
               </Tip>
               <Tip title="Download CSV">
                 <Button
-                  className="pa-answer-card-download pa-answer-card-desktop"
+                  className="pa-answer-card-download"
                   aria-label="Download CSV"
                   size="small"
                   variant="text"
@@ -440,7 +467,7 @@ export function render({model, view}) {
               </Tip>
             </>
           )}
-          {more.length > 0 && <MoreMenu items={more} onAction={onMore} />}
+          {moreEntries.length > 0 && <MoreMenu entries={moreEntries} onAction={onMore} />}
           <span className="pa-answer-card-overlays">{overlay}</span>
         </div>
       )}

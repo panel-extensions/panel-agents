@@ -165,7 +165,7 @@ function CopyButton({text, label}) {
 }
 
 function Step({step, offset, active}) {
-  const title = step.label || step.title || ""
+  const title = step.label || ""
   const aria = step.detail ? `${title}. ${step.detail}` : title
   return (
     <div className={`pa-step ${step.status}`} role="listitem" aria-label={aria}>

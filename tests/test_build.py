@@ -100,8 +100,10 @@ def test_missing_or_outdated_bundle_is_stale(package):
 
 def test_line_endings_do_not_make_bundle_stale(package):
     source = compiler.source_path("StepList")
+    lf = source.read_bytes().replace(b"\r\n", b"\n")
+    source.write_bytes(lf)
     compiler.bundle_path("StepList").write_text(f"{compiler.header('StepList')}\n")
-    source.write_bytes(source.read_bytes().replace(b"\n", b"\r\n"))
+    source.write_bytes(lf.replace(b"\n", b"\r\n"))
 
     assert "StepList" not in compiler.stale()
 
@@ -119,6 +121,15 @@ def test_npx_uses_pinned_esbuild(monkeypatch):
     monkeypatch.setattr(compiler.shutil, "which", lambda cmd: "/bin/npx" if cmd == "npx" else None)
 
     assert compiler.esbuild() == ["/bin/npx", "--yes", f"esbuild@{compiler.ESBUILD_VERSION}"]
+
+
+@pytest.mark.parametrize(("found", "warns"), [(compiler.ESBUILD_VERSION, False), ("0.25.4", True)])
+def test_esbuild_on_path_warns_when_not_pinned_version(monkeypatch, capsys, found, warns):
+    monkeypatch.setattr(compiler.shutil, "which", lambda cmd: "/bin/esbuild" if cmd == "esbuild" else None)
+    monkeypatch.setattr(compiler.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=f"{found}\n"))
+
+    assert compiler.esbuild() == ["esbuild"]
+    assert ("esbuild 0.25.4 from the PATH" in capsys.readouterr().err) is warns
 
 
 def test_pixi_pins_same_esbuild_version():

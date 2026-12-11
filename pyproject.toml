@@ -6,7 +6,6 @@ requires = [
     # MaterialUIComponent._esm_externals; the pre-releases are named so pip picks them.
     "panel >=1.11.3a0",
     "panel-material-ui >=0.18.0rc2",
-    "packaging",
 ]
 build-backend = "hatchling.build"
 
@@ -52,7 +51,6 @@ classifiers = [
 dependencies = [
     # Compiled MaterialUIComponents (StepList, AnswerCard) need panel-material-ui 0.18's
     # shared React/MUI bundle, and Panel 1.11.3a0 is the first release that allows 0.18.
-    "packaging",
     "pandas",
     "panel >=1.11.3a0",
     "panel-material-ui >=0.18.0rc2",

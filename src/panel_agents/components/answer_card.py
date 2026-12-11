@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import logging
 import math
 import re
 import typing as t
@@ -38,13 +39,9 @@ MAX_ROWS = 50
 #: Default maximum rows placed on the clipboard by Copy.
 COPY_ROWS = 1000
 
-_UNITS = {
-    "mw": "MW",
-    "gw": "GW",
-    "kw": "kW",
-    "kwh": "kWh",
-    "mwh": "MWh",
-    "gwh": "GWh",
+#: Column name suffixes :func:`humanize` turns into a parenthesized unit, by
+#: lowercase suffix. Add entries for domain units, e.g. ``UNITS["mw"] = "MW"``.
+UNITS = {
     "pct": "%",
     "percent": "%",
     "usd": "USD",
@@ -53,8 +50,9 @@ _UNITS = {
     "kg": "kg",
 }
 
+logger = logging.getLogger(__name__)
+
 _CARD_CSS = """
-:host { container-type: inline-size; }
 .pa-answer-card-inner {
   display: flex; flex-direction: column; width: 100%; min-width: 0;
   border: 1px solid var(--mui-palette-divider);
@@ -109,9 +107,6 @@ _SQL_KEYWORDS = (
     "min|max|cast|between|like"
 )
 
-_PHONE = 600
-_HIDE_ON_PHONE = f"@media (max-width: {_PHONE - 0.05}px) {{ .pa-answer-card-desktop {{ display: none !important; }} }}"
-
 
 def _safe_str(value: t.Any) -> str:
     try:
@@ -129,7 +124,10 @@ def _count(n: int, noun: str) -> str:
 
 
 def humanize(name: t.Any) -> str:
-    """Return a column name in readable words: ``capacity_mw`` -> ``"Capacity (MW)"``."""
+    """Return a column name in readable words: ``price_usd`` -> ``"Price (USD)"``.
+
+    A trailing word found in :data:`UNITS` becomes a parenthesized unit.
+    """
     text = _safe_str(name).strip()
     if not text:
         return text
@@ -137,7 +135,7 @@ def humanize(name: t.Any) -> str:
     words = [w for w in re.split(r"[_\s.\-]+", spaced) if w]
     if not words:
         return text
-    unit = _UNITS.get(words[-1].lower()) if len(words) > 1 else None
+    unit = UNITS.get(words[-1].lower()) if len(words) > 1 else None
     if unit is not None:
         words = words[:-1]
     phrase = " ".join(w if w.isupper() and len(w) > 1 else w.lower() for w in words)
@@ -356,7 +354,10 @@ class AnswerCard(CompiledComponent):
 
     compact = param.Boolean(
         default=False,
-        doc="Compact layout for narrow docks: moves tabs, Copy and Download into the overflow menu.",
+        doc=(
+            "Compact layout for narrow docks: moves tabs, Copy and Download into the overflow menu. "
+            "Phone-width viewports always use it."
+        ),
     )
 
     builds_on = param.String(
@@ -430,6 +431,8 @@ class AnswerCard(CompiledComponent):
 
     _more_items = param.List(default=[])
 
+    _tab_meta = param.Dict(default={key: list(meta) for key, meta in ANSWER_TABS.items()})
+
     _rename = {
         "data": None,
         "column_labels": None,
@@ -456,7 +459,6 @@ class AnswerCard(CompiledComponent):
             _CARD_CSS,
             _TABLE_CSS,
             _SQL_CSS,
-            _HIDE_ON_PHONE,
             *params.get("stylesheets", []),
         ]
         params.setdefault("css_classes", ["pa-answer-card", f"pa-answer-card-kind-{kind}"])
@@ -464,8 +466,10 @@ class AnswerCard(CompiledComponent):
         self._explicit_tabs = "tabs" in params and bool(params["tabs"])
         self._action_callbacks: list[Callable[[str, dict[str, t.Any]], t.Any]] = []
         self._frame: t.Any = None
+        self._syncing = False
         super().__init__(**params)
         self._sync_data_and_tabs(reset_html=True)
+        self.param.watch(self._on_override, ["caption", "tabs"])
 
     def _process_param_change(self, params: dict[str, t.Any]) -> dict[str, t.Any]:
         changed = dict(params)
@@ -481,6 +485,7 @@ class AnswerCard(CompiledComponent):
             try:
                 source = source()
             except Exception:
+                logger.exception("AnswerCard %r: reading its data callable failed.", self.title or self.name)
                 return None
         return source if _is_frame(source) else None
 
@@ -503,26 +508,26 @@ class AnswerCard(CompiledComponent):
         return tabs
 
     def _compute_more_items(self) -> list[dict[str, t.Any] | None]:
+        # Items flagged "when" only show in a narrow (compact or phone-width) or wide card. The
+        # browser picks, since only it knows the viewport; it drops dividers left dangling.
         items: list[dict[str, t.Any] | None] = []
-        if self.compact:
-            for key in self.tabs:
-                label, icon = ANSWER_TABS[key]
-                items.append(
-                    {
-                        "label": f"Show {label.lower() if key != 'sql' else label}",
-                        "icon": icon,
-                        "tab": key,
-                    }
-                )
-            if self._frame is not None:
-                items.append(None)
-                items.append({"label": "Copy data", "icon": "content_copy", "do": "copy"})
-                items.append({"label": "Download CSV", "icon": "download", "do": "download"})
-        else:
-            if self.sql:
-                items.append({"label": "Show SQL", "icon": "code", "tab": "sql"})
-            if self._frame is not None:
-                items.append({"label": "Download CSV", "icon": "download", "do": "download"})
+        for key in self.tabs:
+            label, icon = ANSWER_TABS[key]
+            items.append(
+                {
+                    "label": f"Show {label.lower() if key != 'sql' else label}",
+                    "icon": icon,
+                    "tab": key,
+                    "when": "narrow",
+                }
+            )
+        if self._frame is not None:
+            items.append(None)
+            items.append({"label": "Copy data", "icon": "content_copy", "do": "copy", "when": "narrow"})
+        if "sql" in self.tabs:
+            items.append({"label": "Show SQL", "icon": "code", "tab": "sql", "when": "wide"})
+        if self._frame is not None:
+            items.append({"label": "Download CSV", "icon": "download", "do": "download"})
         extra = list(self.more_actions)
         if extra:
             if items:
@@ -551,20 +556,41 @@ class AnswerCard(CompiledComponent):
         if reset_html:
             updates["_data_html"] = ""
             updates["_sql_html"] = ""
-        self.param.update(updates)
+        self._syncing = True
+        try:
+            self.param.update(updates)
+        finally:
+            self._syncing = False
         self._fill_tab()
         self._more_items = self._compute_more_items()
+
+    def _on_override(self, *events: param.parameterized.Event) -> None:
+        # Setting caption or tabs pins them; setting them empty returns them to automatic.
+        if self._syncing:
+            return
+        for event in events:
+            if event.name == "caption":
+                self._explicit_caption = bool(event.new)
+            else:
+                self._explicit_tabs = bool(event.new)
+        if not (self._explicit_caption and self._explicit_tabs):
+            self._sync_data_and_tabs()
+        else:
+            self._more_items = self._compute_more_items()
 
     @param.depends("data", "sources", "kind_label", "sql", "kind", watch=True)
     def _on_content_changed(self) -> None:
         self._sync_data_and_tabs(reset_html=True)
 
-    @param.depends("compact", "more_actions", watch=True)
+    @param.depends("more_actions", watch=True)
     def _on_menu_changed(self) -> None:
         self._more_items = self._compute_more_items()
 
     def update_data(self) -> None:
-        """Re-read ``data`` (e.g. when ``data`` is a callable) and refresh caption and table."""
+        """Re-read ``data`` (e.g. when ``data`` is a callable) and refresh caption and table.
+
+        The Data tab, Copy and Download all use the rows read here, so they always agree.
+        """
         self._sync_data_and_tabs(reset_html=True)
 
     def show_tab(self, name: str) -> None:
@@ -597,17 +623,15 @@ class AnswerCard(CompiledComponent):
             callback(kind, msg)
 
     def _copy_text(self) -> str | None:
-        frame = self._read_frame()
-        if frame is None:
+        if self._frame is None:
             return None
-        return frame_text(frame, sep="\t", max_rows=self.copy_rows)
+        return frame_text(self._frame, sep="\t", max_rows=self.copy_rows)
 
     def _send_download(self) -> None:
-        frame = self._read_frame()
-        if frame is None:
+        if self._frame is None:
             return
         self._send_msg(
-            {"type": "download", "text": frame_text(frame, sep=","), "filename": f"{self.filename}.csv"}
+            {"type": "download", "text": frame_text(self._frame, sep=","), "filename": f"{self.filename}.csv"}
         )
 
     def _allowed_action_ids(self) -> set[str]:
@@ -662,6 +686,7 @@ __all__ = [
     "ANSWER_TABS",
     "COPY_ROWS",
     "MAX_ROWS",
+    "UNITS",
     "AnswerAction",
     "AnswerCard",
     "format_value",

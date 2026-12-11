@@ -46,5 +46,5 @@ class BuildHook(BuildHookInterface):
             raise RuntimeError(
                 f"panel-agents' component bundles are missing ({', '.join(missing)}). "
                 "PANEL_AGENTS_SKIP_COMPILE only works for a build from an sdist, which ships "
-                "them; otherwise build with esbuild on the PATH and without it."
+                "them; otherwise put esbuild on the PATH and unset PANEL_AGENTS_SKIP_COMPILE."
             )

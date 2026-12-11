@@ -8,7 +8,8 @@ The bundles are not checked in: the build hook in ``hatch_build.py`` runs
 this for every wheel, sdist and editable install, and only recompiles the
 bundles whose source changed. Needs ``esbuild`` (or ``npx``, which runs the
 pinned ``ESBUILD_VERSION``) on the PATH and a panel-material-ui whose
-``MaterialUIComponent`` exposes ``_esm_externals``.
+``MaterialUIComponent`` exposes ``_esm_externals``. An ``esbuild`` on the PATH
+is used whatever its version, with a warning when it is not the pinned one.
 
     python scripts/compile_components.py          # stale bundles only
     python scripts/compile_components.py --force  # every bundle
@@ -102,6 +103,12 @@ def stand_in(name: str):
 def esbuild() -> list[str]:
     """Return the command that runs esbuild."""
     if shutil.which("esbuild"):
+        found = subprocess.run(["esbuild", "--version"], capture_output=True, text=True, check=False).stdout.strip()
+        if found != ESBUILD_VERSION:
+            sys.stderr.write(
+                f"warning: compiling with esbuild {found or '(unknown version)'} from the PATH; "
+                f"the bundles are pinned to {ESBUILD_VERSION}.\n"
+            )
         return ["esbuild"]
     if npx := shutil.which("npx"):
         return [npx, "--yes", f"esbuild@{ESBUILD_VERSION}"]

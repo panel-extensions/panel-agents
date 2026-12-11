@@ -87,19 +87,17 @@ class StepItem:
             return spec
         if not isinstance(spec, t.Mapping):
             raise TypeError(f"A step must be a StepItem or dict, not {type(spec).__name__}.")
-        label = spec.get("label") if "label" in spec else spec.get("title", "")
-        duration = spec["duration"] if "duration" in spec else spec.get("seconds")
-        code = spec["code"] if "code" in spec else spec.get("sql", "")
+        duration = spec.get("duration")
         return cls(
             id=str(spec.get("id", "")),
-            label=str(label or ""),
+            label=str(spec.get("label") or ""),
             status=str(spec.get("status", "success")),
             detail=str(spec.get("detail") or ""),
             error=str(spec.get("error") or ""),
             approval=str(spec.get("approval") or ""),
             duration=float(duration) if duration is not None else None,
             started=float(spec["started"]) if spec.get("started") is not None else None,
-            code=str(code or ""),
+            code=str(spec.get("code") or ""),
             code_label=str(spec.get("code_label") or "Copy"),
             action_label=str(spec.get("action_label") or ""),
             action_icon=str(spec.get("action_icon") or "code"),
@@ -285,7 +283,10 @@ class StepList(CompiledComponent):
         doc="Overall status controlling the header icon and colour.",
     )
 
-    open = param.Boolean(default=False, doc="Whether the step list starts expanded.")
+    open = param.Boolean(
+        default=False,
+        doc="Whether the step list is expanded. The browser syncs it back, so it can be watched like any parameter.",
+    )
 
     started = param.Number(
         default=None,
@@ -359,7 +360,10 @@ class StepList(CompiledComponent):
         return super()._process_param_change(changed)
 
     def on_toggle(self, callback: Callable[[bool], t.Any]) -> None:
-        """Call ``callback(open)`` when the user expands or collapses the step list."""
+        """Call ``callback(open)`` when the user expands or collapses the step list.
+
+        Only user toggles call it; ``self.param.watch(fn, "open")`` also sees changes made from Python.
+        """
         self._toggle_callbacks.append(callback)
 
     def on_action(self, callback: Callable[[str, dict[str, t.Any]], t.Any]) -> None:

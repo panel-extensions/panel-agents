@@ -1,4 +1,4 @@
-"""Unit tests for AnswerCard, AnswerAction, Snackbar and formatting helpers."""
+"""Unit tests for AnswerCard, AnswerAction and formatting helpers."""
 
 import datetime as dt
 
@@ -6,8 +6,9 @@ import pandas as pd
 import panel_material_ui as pmui
 import pytest
 
-from panel_agents import AnswerAction, AnswerCard, Snackbar
+from panel_agents import AnswerAction, AnswerCard
 from panel_agents.components.answer_card import (
+    UNITS,
     format_value,
     frame_text,
     humanize,
@@ -19,13 +20,14 @@ from panel_agents.components.answer_card import (
 @pytest.mark.parametrize(
     ("name", "label"),
     [
-        ("capacity_mw", "Capacity (MW)"),
-        ("new_capacity_mw", "New capacity (MW)"),
+        ("price_usd", "Price (USD)"),
+        ("unit_price_eur", "Unit price (EUR)"),
+        ("capacity_mw", "Capacity mw"),
         ("t_manu", "T manu"),
         ("yearOnline", "Year online"),
         ("share_pct", "Share (%)"),
         ("GE", "GE"),
-        ("mw", "Mw"),
+        ("usd", "Usd"),
     ],
 )
 def test_humanize_column_names(name, label):
@@ -240,30 +242,73 @@ def test_answer_card_compact_moves_tabs_and_data_actions_into_more_menu():
     assert "Download CSV" in labels
 
 
-def test_snackbar_show_actions_escaping_and_hide():
-    bar = Snackbar(duration=0, bottom=64)
-    assert bar.visible is False
-    assert bar._bar.visible is False
-    assert bar._bar.styles["bottom"] == "64px"
+def test_humanize_uses_registered_units(monkeypatch):
+    monkeypatch.setitem(UNITS, "mw", "MW")
 
-    ran = []
-    bar.show("Added **chart** <script>", actions=[("Open", lambda: ran.append("open")), ("Undo", lambda: ran.append("undo"))])
-    assert bar.visible is True
-    assert bar._bar.visible is True
-    assert len(bar._actions_row.objects) == 2
-    assert [b.label for b in bar._actions_row.objects] == ["Open", "Undo"]
-    assert "<script>" not in bar._text.object
+    assert humanize("new_capacity_mw") == "New capacity (MW)"
 
-    # Triggering an action hides the bar and executes the callback.
-    bar._actions_row.objects[1].param.trigger("clicks")
-    assert bar.visible is False
-    assert ran == ["undo"]
 
-    # Mapping form works too, and bottom updates styles reactively.
-    bar.bottom = 120
-    assert bar._bar.styles["bottom"] == "120px"
-    bar.show("Saved", actions={"View": lambda: ran.append("view")})
-    assert bar.visible is True
-    assert [b.label for b in bar._actions_row.objects] == ["View"]
-    bar.hide()
-    assert bar.visible is False
+def test_answer_card_menu_flags_items_for_narrow_and_wide_cards():
+    card = AnswerCard(
+        object=pmui.Typography("View"),
+        data=pd.DataFrame({"a": [1]}),
+        sql="SELECT 1",
+        more_actions=[AnswerAction("comment", "Comment")],
+    )
+
+    def shown(when):
+        return [
+            item["label"] if item else None
+            for item in card._more_items
+            if item is None or item.get("when") in (None, when)
+        ]
+
+    assert shown("narrow") == ["Show chart", "Show data", "Show SQL", None, "Copy data", "Download CSV", None, "Comment"]
+    assert shown("wide") == [None, "Show SQL", "Download CSV", None, "Comment"]
+
+
+def test_answer_card_data_callable_errors_are_logged(caplog):
+    def broken():
+        raise RuntimeError("database is down")
+
+    with caplog.at_level("ERROR", logger="panel_agents.components.answer_card"):
+        card = AnswerCard(title="Sales", data=broken)
+
+    assert card._has_data is False
+    assert "database is down" in caplog.text
+    assert "'Sales'" in caplog.text
+
+
+def test_answer_card_copy_and_download_use_the_rows_on_show():
+    rows = [pd.DataFrame({"a": [1, 2]})]
+    card = AnswerCard(object=pmui.Typography("View"), data=lambda: rows[0])
+    sent = []
+    card._send_msg = lambda msg: sent.append(msg)  # type: ignore[method-assign]
+
+    rows[0] = pd.DataFrame({"a": [1, 2, 3]})
+    card._handle_msg({"type": "copy"})
+    card._handle_msg({"type": "download"})
+
+    assert card.caption == "2 rows"
+    assert [msg["text"] for msg in sent] == ["a\n1\n2\n", "a\n1\n2\n"]
+
+    card.update_data()
+    card._handle_msg({"type": "download"})
+    assert card.caption == "3 rows"
+    assert sent[-1]["text"] == "a\n1\n2\n3\n"
+
+
+def test_answer_card_caption_and_tabs_set_later_are_kept_until_cleared():
+    card = AnswerCard(object=pmui.Typography("View"), data=pd.DataFrame({"a": [1]}), sql="SELECT 1")
+
+    card.caption = "Pinned"
+    card.tabs = ["chart", "sql"]
+    card.data = pd.DataFrame({"a": [1, 2]})
+    assert card.caption == "Pinned"
+    assert card.tabs == ["chart", "sql"]
+    assert [item["tab"] for item in card._more_items if item and "tab" in item] == ["chart", "sql", "sql"]
+
+    card.caption = ""
+    card.tabs = []
+    assert card.caption == "2 rows"
+    assert card.tabs == ["chart", "data", "sql"]
