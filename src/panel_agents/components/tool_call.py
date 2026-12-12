@@ -18,9 +18,10 @@ from panel.viewable import Viewer
 from .._labels import _lower, approval_labels
 from ..security import _escape_markdown
 from ..state import ApprovalRequest, QuestionRequest, RunState, ToolCallState
+from .answer_card import _PREVIEW_SLOP, MAX_ROWS, PREVIEW_ROWS
 from .approval import ApprovalCard
 from .question import QuestionCard
-from .renderers import _code_fence, _dump_json, _output_markdown, output_format, render_output
+from .renderers import _code_fence, _dump_json, _output_markdown, _uses_table_preview, output_format, render_output
 
 # ChatStep only knows four statuses; the extra ones are conveyed by a badge.
 _STEP_STATUS = {
@@ -236,6 +237,10 @@ class ToolCallCard(Viewer):
         Number of lines of a code or JSON result shown before a
         "Show all" button expands it.""")
 
+    preview_rows = param.Integer(default=PREVIEW_ROWS, bounds=(1, None), doc="""
+        Initial number of rows of a tabular result shown before a
+        "Show more" button expands it.""")
+
     collapsed = param.Boolean(default=True, doc="Whether the card body is collapsed.")
 
     label = param.Parameter(default=None, doc="""
@@ -438,8 +443,24 @@ class ToolCallCard(Viewer):
             self._result.objects = []
             self._result_section.visible = False
             return
+        if self.max_items > self.preview_rows + _PREVIEW_SLOP and _uses_table_preview(result):
+            total = len(result)
+            cap = min(MAX_ROWS, self.max_items)
+            trimmed = result.head(cap) if hasattr(result, "head") else result[:cap]
+            self._result.objects = [
+                render_output(
+                    trimmed,
+                    max_lines=self.max_lines,
+                    preview_rows=self.preview_rows,
+                    max_rows=cap,
+                    total_rows=total,
+                )
+            ]
+            self._hint.object = ""
+            self._result_section.visible = True
+            return
         value, hint = _truncate(result, self.max_chars, self.max_items)
-        self._result.objects = [render_output(value, max_lines=self.max_lines)]
+        self._result.objects = [render_output(value, max_lines=self.max_lines, preview_rows=self.preview_rows)]
         self._hint.object = f'<div class="tc-hint">{escape(hint)}</div>' if hint else ""
         self._result_section.visible = True
 

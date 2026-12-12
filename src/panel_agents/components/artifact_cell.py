@@ -19,6 +19,7 @@ from panel.viewable import Viewer
 from ..actions import ActionRegistry
 from ..artifacts.model import Artifact
 from ..security import _escape_markdown, _plain_typography, untrusted_markdown
+from .answer_card import PREVIEW_ROWS
 from .artifacts import _kind_icon
 from .renderers import render
 
@@ -156,7 +157,8 @@ class ArtifactCell(Viewer):
         artifact = self.artifact
         try:
             if self.renderer is None:
-                return render(artifact.value, artifact.kind)
+                options = {"page_size": PREVIEW_ROWS} if artifact.kind == "table" else {}
+                return render(artifact.value, artifact.kind, **options)
             view = self.renderer(artifact)
         except Exception as exc:
             # A broken renderer must not stop the run that published the artifact.

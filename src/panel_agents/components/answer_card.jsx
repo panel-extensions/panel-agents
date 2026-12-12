@@ -163,6 +163,9 @@ export function render({model, view}) {
   const [compact] = model.useState("compact")
   const [buildsOn] = model.useState("builds_on")
   const [dataHtml] = model.useState("_data_html")
+  const [dataFooter] = model.useState("_data_footer")
+  const [dataCanExpand] = model.useState("_data_can_expand")
+  const [dataExpanded] = model.useState("data_expanded")
   const [sqlHtml] = model.useState("_sql_html")
   const [sql] = model.useState("sql")
   const [sqlMeta] = model.useState("sql_meta")
@@ -302,7 +305,27 @@ export function render({model, view}) {
       </>
     )
   } else if (hasData) {
-    body = <div className="pa-answer-card-data" style={{margin: "0 8px 4px 8px"}} dangerouslySetInnerHTML={{__html: dataHtml}} />
+    body = (
+      <div className="pa-answer-card-data" style={{margin: "0 8px 4px 8px"}}>
+        <div dangerouslySetInnerHTML={{__html: dataHtml}} />
+        {dataFooter && (
+          <div className="pa-answer-table-foot">
+            <span className="pa-answer-table-foot-text">{dataFooter}</span>
+            {dataCanExpand && (
+              <Button
+                className="pa-answer-table-toggle"
+                size="small"
+                variant="text"
+                sx={{textTransform: "none", minWidth: 0, py: 0, px: 0.75, fontSize: "0.75rem", lineHeight: 1.5}}
+                onClick={() => send({type: "toggle_data"})}
+              >
+                {dataExpanded ? "Show less" : "Show more"}
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+    )
   } else {
     body = (
       <Typography variant="body2" sx={{color: "text.secondary", m: "8px 16px"}}>

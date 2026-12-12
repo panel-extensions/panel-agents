@@ -86,6 +86,8 @@ def test_code_fence_outlasts_backticks_in_the_text():
 
 
 def test_render_output_paths():
+    from panel_agents.components.renderers import _RENDERERS, register_renderer, render
+
     text = render_output("# Title\n\nbody")
     assert isinstance(text, pn.pane.Markdown) and text.disable_anchors
     code = render_output({"a": 1})
@@ -95,6 +97,20 @@ def test_render_output_paths():
     assert type(table) is pn.pane.DataFrame
     records = render_output([{"a": 1}, {"a": 2}])
     assert type(records) is pn.pane.DataFrame
+    direct_records = render([{"a": 1}, {"a": 2}])
+    assert type(direct_records) is pn.pane.DataFrame
+    scalar = render_output(3.5)
+    assert scalar.object == 3.5
+
+    class _Sentinel:
+        pass
+
+    snapshot = list(_RENDERERS)
+    try:
+        register_renderer(lambda v: pn.pane.Str("custom"), applies=lambda v: isinstance(v, _Sentinel))
+        assert render_output(_Sentinel()).object == "custom"
+    finally:
+        _RENDERERS[:] = snapshot
 
 
 def test_long_code_collapses_until_show_all():
@@ -131,3 +147,60 @@ def test_code_and_table_renderers_size_to_content():
 
     wide = render(pd.DataFrame({f"c{i}": [i] for i in range(8)}), kind="table")
     assert isinstance(wide, pn.widgets.Tabulator) and wide.layout != "fit_columns"
+
+
+def test_render_output_table_previews_short_rows_and_toggles():
+    small = render_output(pd.DataFrame({"a": range(12)}))
+    assert type(small) is pn.pane.DataFrame
+    assert len(small.object) == 12
+
+    column = render_output(pd.DataFrame({"a": range(80)}))
+    pane, footer = column.objects
+    caption, button = footer.objects
+    assert type(pane) is pn.pane.DataFrame
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 80 rows"
+    assert button.label == "Show more"
+
+    button.clicks += 1
+    assert len(pane.object) == 50
+    assert caption.object == "Showing 50 of 80 rows"
+    assert button.label == "Show less"
+
+    button.clicks += 1
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 80 rows"
+    assert button.label == "Show more"
+
+    rec_col = render_output([{"a": i} for i in range(25)])
+    rec_pane, rec_footer = rec_col.objects
+    rec_caption, rec_button = rec_footer.objects
+    assert len(rec_pane.object) == 10
+    assert rec_caption.object == "Showing 10 of 25 rows"
+    rec_button.clicks += 1
+    assert len(rec_pane.object) == 25
+    assert rec_caption.object == "25 rows"
+    assert rec_button.label == "Show less"
+
+
+def test_render_output_records_slices_before_from_records(monkeypatch):
+    seen_lengths = []
+    real_from_records = pd.DataFrame.from_records
+
+    def spy(data, *args, **kwargs):
+        seen_lengths.append(len(data))
+        return real_from_records(data, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "from_records", spy)
+    col = render_output([{"a": i} for i in range(120)])
+    pane, footer = col.objects
+    caption, button = footer.objects
+    assert seen_lengths == [50]
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 120 rows"
+    assert button.label == "Show more"
+
+    button.clicks += 1
+    assert len(pane.object) == 50
+    assert caption.object == "Showing 50 of 120 rows"
+    assert button.label == "Show less"

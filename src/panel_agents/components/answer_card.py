@@ -33,6 +33,12 @@ ANSWER_TABS = {
     "sql": ("SQL", "code"),
 }
 
+#: Default initial rows shown in the Data tab before expanding.
+PREVIEW_ROWS = 10
+
+#: Extra rows absorbed into the preview so "Show more" never appears for 1-2 hidden rows.
+_PREVIEW_SLOP = 2
+
 #: Default maximum rows shown in the Data tab; downloads include all rows.
 MAX_ROWS = 50
 
@@ -86,6 +92,7 @@ table.pa-answer-table { border-collapse: collapse; width: 100%; font-size: 0.875
 .pa-answer-table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .pa-answer-table-wrap { overflow-x: auto; }
 .pa-answer-table-foot {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 8px 12px 4px; font-size: 0.75rem; color: var(--mui-palette-text-secondary);
 }
 """
@@ -201,10 +208,33 @@ def _numeric(frame: t.Any, column: t.Any) -> bool:
     return kind in "iuf" and not (kind in "iu" and "year" in str(column).lower())
 
 
+def _table_footer(shown: int, total: int) -> str:
+    if total > shown:
+        return f"Showing {shown:,} of {total:,} rows"
+    return _count(total, "row")
+
+
+def _preview_plan(
+    total: int,
+    preview_rows: int = PREVIEW_ROWS,
+    max_rows: int = MAX_ROWS,
+    *,
+    expanded: bool = False,
+) -> tuple[int, bool]:
+    """Return ``(rows_to_show, can_expand)`` for a table of *total* rows."""
+    cap = min(total, max_rows)
+    can_expand = cap > preview_rows + _PREVIEW_SLOP
+    if not can_expand or expanded:
+        return cap, can_expand
+    return min(preview_rows, cap), True
+
+
 def table_html(
     frame: t.Any,
     labels: Callable[[str], str | None] | None = None,
     max_rows: int = MAX_ROWS,
+    *,
+    include_footer: bool = True,
 ) -> str:
     """Render *frame* as an escaped HTML table with humanized headers and formatted values."""
     columns = [str(c) for c in frame.columns]
@@ -227,13 +257,14 @@ def table_html(
             cls = ' class="num"' if is_num else ""
             cells.append(f"<td{cls}>{html.escape(format_value(value, name))}</td>")
         rows.append(f"<tr>{''.join(cells)}</tr>")
-    total = len(frame)
-    foot = f"{len(shown):,} of {total:,} rows" if total > len(shown) else _count(total, "row")
-    return (
+    table = (
         f'<div class="pa-answer-table-wrap"><table class="pa-answer-table"><thead><tr>{"".join(head)}'
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
-        f'<div class="pa-answer-table-foot">{html.escape(foot)}</div>'
     )
+    if not include_footer:
+        return table
+    foot = _table_footer(len(shown), len(frame))
+    return f'{table}<div class="pa-answer-table-foot">{html.escape(foot)}</div>'
 
 
 def frame_text(frame: t.Any, sep: str = "\t", max_rows: int | None = None) -> str:
@@ -377,7 +408,18 @@ class AnswerCard(CompiledComponent):
         doc="Optional callable(column_name) -> label | None overriding humanized Data tab column headers.",
     )
 
+    preview_rows = param.Integer(
+        default=PREVIEW_ROWS,
+        bounds=(1, None),
+        doc="Initial rows displayed in the Data tab before expanding up to max_rows.",
+    )
+
     max_rows = param.Integer(default=MAX_ROWS, bounds=(1, None), doc="Maximum rows displayed in the Data tab.")
+
+    data_expanded = param.Boolean(
+        default=False,
+        doc="Whether the Data tab preview is expanded up to max_rows.",
+    )
 
     copy_rows = param.Integer(default=COPY_ROWS, bounds=(1, None), doc="Maximum rows copied to the clipboard.")
 
@@ -425,6 +467,10 @@ class AnswerCard(CompiledComponent):
 
     _data_html = param.String(default="")
 
+    _data_footer = param.String(default="")
+
+    _data_can_expand = param.Boolean(default=False)
+
     _sql_html = param.String(default="")
 
     _has_data = param.Boolean(default=False)
@@ -436,6 +482,7 @@ class AnswerCard(CompiledComponent):
     _rename = {
         "data": None,
         "column_labels": None,
+        "preview_rows": None,
         "max_rows": None,
         "copy_rows": None,
         "filename": None,
@@ -555,6 +602,8 @@ class AnswerCard(CompiledComponent):
             updates["caption"] = self._auto_caption()
         if reset_html:
             updates["_data_html"] = ""
+            updates["_data_footer"] = ""
+            updates["_data_can_expand"] = False
             updates["_sql_html"] = ""
         self._syncing = True
         try:
@@ -598,6 +647,28 @@ class AnswerCard(CompiledComponent):
         if name in self.tabs:
             self.tab = name
 
+    def _render_data(self) -> dict[str, t.Any]:
+        total = len(self._frame)
+        limit, can_expand = _preview_plan(
+            total, self.preview_rows, self.max_rows, expanded=self.data_expanded
+        )
+        return {
+            "_data_html": table_html(
+                self._frame, self.column_labels, max_rows=limit, include_footer=False
+            ),
+            "_data_footer": _table_footer(min(limit, total), total),
+            "_data_can_expand": can_expand,
+        }
+
+    @param.depends("preview_rows", "max_rows", "column_labels", "data_expanded", watch=True)
+    def _on_data_display_changed(self) -> None:
+        if self._frame is None:
+            return
+        if self.tab == "data" or (self.tab == self.kind and self.object is None):
+            self.param.update(self._render_data())
+        elif self._data_html:
+            self.param.update(_data_html="", _data_footer="", _data_can_expand=False)
+
     @param.depends("tab", watch=True)
     def _fill_tab(self) -> None:
         tab = self.tab
@@ -606,7 +677,7 @@ class AnswerCard(CompiledComponent):
             return
         if (tab == "data" or (tab == self.kind and self.object is None)) and not self._data_html:
             if self._frame is not None:
-                self._data_html = table_html(self._frame, self.column_labels, max_rows=self.max_rows)
+                self.param.update(self._render_data())
         elif tab == "sql" and not self._sql_html and self.sql:
             self._sql_html = sql_html(self.sql)
 
@@ -665,6 +736,8 @@ class AnswerCard(CompiledComponent):
             self._send_msg({"type": "copy", "text": self._copy_text()})
         elif kind == "download" and self._frame is not None:
             self._send_download()
+        elif kind == "toggle_data" and self._frame is not None and self._data_can_expand:
+            self.data_expanded = not self.data_expanded
         elif kind == "more":
             index = msg.get("index")
             items = self._more_items
@@ -686,6 +759,7 @@ __all__ = [
     "ANSWER_TABS",
     "COPY_ROWS",
     "MAX_ROWS",
+    "PREVIEW_ROWS",
     "UNITS",
     "AnswerAction",
     "AnswerCard",

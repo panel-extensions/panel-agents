@@ -10,7 +10,12 @@ import pytest
 
 from panel_agents import AnswerAction, AnswerCard
 from panel_agents.components.answer_card import (
+    COPY_ROWS,
+    MAX_ROWS,
+    PREVIEW_ROWS,
     UNITS,
+    _preview_plan,
+    _table_footer,
     format_value,
     frame_text,
     humanize,
@@ -384,3 +389,129 @@ def test_answer_card_without_data_handles_copy_download_and_tab_resets():
     labels = [item["label"] for item in card._more_items if isinstance(item, dict)]
     assert "Pin" in labels
     assert "Delete" in labels
+
+
+@pytest.mark.parametrize(
+    ("total", "preview_rows", "max_rows", "expanded", "expected_rows", "expected_can_expand", "expected_footer"),
+    [
+        (0, 10, 50, False, 0, False, "0 rows"),
+        (1, 10, 50, False, 1, False, "1 row"),
+        (10, 10, 50, False, 10, False, "10 rows"),
+        (11, 10, 50, False, 11, False, "11 rows"),
+        (12, 10, 50, False, 12, False, "12 rows"),
+        (13, 10, 50, False, 10, True, "Showing 10 of 13 rows"),
+        (13, 10, 50, True, 13, True, "13 rows"),
+        (50, 10, 50, False, 10, True, "Showing 10 of 50 rows"),
+        (50, 10, 50, True, 50, True, "50 rows"),
+        (1234, 10, 50, False, 10, True, "Showing 10 of 1,234 rows"),
+        (1234, 10, 50, True, 50, True, "Showing 50 of 1,234 rows"),
+        (100, 10, 12, False, 12, False, "Showing 12 of 100 rows"),
+        (100, 10, 5, False, 5, False, "Showing 5 of 100 rows"),
+        (100, 50, 50, False, 50, False, "Showing 50 of 100 rows"),
+    ],
+)
+def test_preview_plan_and_footer_text(
+    total, preview_rows, max_rows, expanded, expected_rows, expected_can_expand, expected_footer
+):
+    rows, can_expand = _preview_plan(total, preview_rows, max_rows, expanded=expanded)
+    assert rows == expected_rows
+    assert can_expand is expected_can_expand
+    assert _table_footer(rows, total) == expected_footer
+
+
+def test_answer_card_preview_rows_expand_collapse_and_threshold():
+    assert PREVIEW_ROWS == 10
+    assert MAX_ROWS == 50
+
+    # <= preview_rows + 2 shows all rows with no expand button and ignores toggle_data.
+    small = AnswerCard(kind="data", data=pd.DataFrame({"x": range(12)}))
+    assert small._data_html.count("<tr>") == 13
+    assert small._data_footer == "12 rows"
+    assert small._data_can_expand is False
+    small._handle_msg({"type": "toggle_data"})
+    assert small.data_expanded is False
+
+    # 1,234 rows starts at 10, expands to 50, survives tab switches and data updates, and collapses back.
+    rows = [pd.DataFrame({"x": range(1234)})]
+    card = AnswerCard(
+        object=pmui.Typography("Chart"),
+        title="Large table",
+        data=lambda: rows[0],
+    )
+    sent = []
+    card._send_msg = lambda msg: sent.append(msg)  # type: ignore[method-assign]
+
+    card.show_tab("data")
+    assert card._data_html.count("<tr>") == 11
+    assert card._data_footer == "Showing 10 of 1,234 rows"
+    assert card._data_can_expand is True
+    assert card.data_expanded is False
+
+    # Copy and Download still cover COPY_ROWS and the full table while collapsed.
+    card._handle_msg({"type": "copy"})
+    card._handle_msg({"type": "download"})
+    assert len(sent[0]["text"].splitlines()) == COPY_ROWS + 1
+    assert len(sent[1]["text"].splitlines()) == 1234 + 1
+
+    # Expand in place.
+    card._handle_msg({"type": "toggle_data"})
+    assert card.data_expanded is True
+    assert card._data_html.count("<tr>") == 51
+    assert card._data_footer == "Showing 50 of 1,234 rows"
+
+    # Expanded state is per-card and survives tab switches and update_data().
+    other = AnswerCard(kind="data", data=pd.DataFrame({"x": range(100)}))
+    assert other.data_expanded is False
+    assert other._data_html.count("<tr>") == 11
+
+    card.show_tab("chart")
+    card.show_tab("data")
+    assert card.data_expanded is True
+    assert card._data_html.count("<tr>") == 51
+
+    rows[0] = pd.DataFrame({"x": range(2000)})
+    card.update_data()
+    assert card.data_expanded is True
+    assert card._data_html.count("<tr>") == 51
+    assert card._data_footer == "Showing 50 of 2,000 rows"
+
+    # Collapse back.
+    card._handle_msg({"type": "toggle_data"})
+    assert card.data_expanded is False
+    assert card._data_html.count("<tr>") == 11
+    assert card._data_footer == "Showing 10 of 2,000 rows"
+
+    # Updating preview_rows or max_rows refreshes the rendered table, clears it lazily off-tab,
+    # ignores cards without data, and keeps preview_rows Python-only.
+    card.preview_rows = 15
+    assert card._data_html.count("<tr>") == 16
+    assert card._data_footer == "Showing 15 of 2,000 rows"
+    card.show_tab("chart")
+    card.preview_rows = 8
+    assert card._data_html == ""
+    card.show_tab("data")
+    assert card._data_html.count("<tr>") == 9
+    card.max_rows = 20
+    card.data_expanded = True
+    assert card._data_html.count("<tr>") == 21
+    assert card._data_footer == "Showing 20 of 2,000 rows"
+
+    empty = AnswerCard(object=pmui.Typography("Only view"))
+    empty.preview_rows = 5
+    assert empty._data_html == ""
+
+    model = card.get_root()
+    props = model.data.properties_with_values()
+    assert "preview_rows" not in props
+    assert "max_rows" not in props
+
+
+def test_table_html_optional_footer_and_default_max_rows():
+    frame = pd.DataFrame({"x": range(120)})
+    with_footer = table_html(frame)
+    assert with_footer.count("<tr>") == MAX_ROWS + 1
+    assert "Showing 50 of 120 rows" in with_footer
+
+    without_footer = table_html(frame, max_rows=10, include_footer=False)
+    assert without_footer.count("<tr>") == 11
+    assert "pa-answer-table-foot" not in without_footer
