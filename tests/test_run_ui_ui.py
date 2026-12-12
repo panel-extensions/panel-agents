@@ -357,3 +357,45 @@ def test_answer_card_data_preview_expands_survives_rerender_and_collapses(page, 
     expect(large_el.locator(".pa-answer-table tbody tr")).to_have_count(10)
     expect(large_el.locator(".pa-answer-table-foot-text")).to_have_text("Showing 10 of 1,234 rows")
     expect(toggle).to_have_text("Show more")
+
+
+def test_answer_card_expanded_preview_paints_every_row_without_a_blank_band(page):
+    page.set_viewport_size({"width": 800, "height": 800})
+    card = AnswerCard(
+        kind="data",
+        title="Revenue by region and product",
+        data=pd.DataFrame({"rank": range(1, 1235), "revenue": [12_500.5 - i for i in range(1234)]}),
+        css_classes=["pa-answer-card", "card-expand"],
+    )
+    serve_component(page, pmui.Page(main=[card]))
+
+    card_el = page.locator(".card-expand")
+    rows = card_el.locator(".pa-answer-table tbody tr")
+    expect(rows).to_have_count(10)
+    card_el.locator(".pa-answer-table-toggle").click()
+    expect(rows).to_have_count(50)
+
+    for i in range(50):
+        row = rows.nth(i)
+        row.scroll_into_view_if_needed()
+        expect(row).to_be_visible()
+        expect(row.locator("td").first).to_have_text(str(i + 1))
+
+    def gap_below_content():
+        return card_el.locator(".pa-answer-card-inner").evaluate(
+            """inner => {
+                const box = inner.getBoundingClientRect()
+                const last = inner.lastElementChild.getBoundingClientRect()
+                return box.bottom - last.bottom
+            }"""
+        )
+
+    wait_until(lambda: abs(gap_below_content()) <= 2, page)
+    card_box = card_el.bounding_box()
+    inner_box = card_el.locator(".pa-answer-card-inner").bounding_box()
+    assert abs(card_box["height"] - inner_box["height"]) <= 2
+
+    card_el.locator(".pa-answer-table-toggle").click()
+    expect(rows).to_have_count(10)
+    expect(card_el.locator(".pa-answer-table-foot-text")).to_have_text("Showing 10 of 1,234 rows")
+    wait_until(lambda: abs(gap_below_content()) <= 2, page)
