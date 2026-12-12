@@ -21,7 +21,7 @@ from ..state import ApprovalRequest, QuestionRequest, RunState, ToolCallState
 from .answer_card import _PREVIEW_SLOP, MAX_ROWS, PREVIEW_ROWS
 from .approval import ApprovalCard
 from .question import QuestionCard
-from .renderers import _code_fence, _dump_json, _is_records, _output_markdown, output_format, render_output
+from .renderers import _code_fence, _dump_json, _output_markdown, _uses_table_preview, output_format, render_output
 
 # ChatStep only knows four statuses; the extra ones are conveyed by a badge.
 _STEP_STATUS = {
@@ -443,7 +443,7 @@ class ToolCallCard(Viewer):
             self._result.objects = []
             self._result_section.visible = False
             return
-        if (output_format(result)[0] == "table" or _is_records(result)) and self.max_items > self.preview_rows + _PREVIEW_SLOP:
+        if self.max_items > self.preview_rows + _PREVIEW_SLOP and _uses_table_preview(result):
             total = len(result)
             cap = min(MAX_ROWS, self.max_items)
             trimmed = result.head(cap) if hasattr(result, "head") else result[:cap]

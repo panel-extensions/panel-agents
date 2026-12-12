@@ -181,3 +181,26 @@ def test_render_output_table_previews_short_rows_and_toggles():
     assert len(rec_pane.object) == 25
     assert rec_caption.object == "25 rows"
     assert rec_button.label == "Show less"
+
+
+def test_render_output_records_slices_before_from_records(monkeypatch):
+    seen_lengths = []
+    real_from_records = pd.DataFrame.from_records
+
+    def spy(data, *args, **kwargs):
+        seen_lengths.append(len(data))
+        return real_from_records(data, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "from_records", spy)
+    col = render_output([{"a": i} for i in range(120)])
+    pane, footer = col.objects
+    caption, button = footer.objects
+    assert seen_lengths == [50]
+    assert len(pane.object) == 10
+    assert caption.object == "Showing 10 of 120 rows"
+    assert button.label == "Show more"
+
+    button.clicks += 1
+    assert len(pane.object) == 50
+    assert caption.object == "Showing 50 of 120 rows"
+    assert button.label == "Show less"

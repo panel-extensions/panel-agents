@@ -345,7 +345,7 @@ def test_answer_card_data_preview_expands_survives_rerender_and_collapses(page, 
     expect(page.locator(".card-second .pa-answer-table tbody tr")).to_have_count(10)
     expect(page.locator(".card-second .pa-answer-table-toggle")).to_have_text("Show more")
 
-    # Expanded state survives switching tabs and re-rendering the card.
+    # Expanded state survives switching tabs.
     large_el.get_by_role("button", name="Chart", exact=True).click()
     expect(large_el.locator(".preview-chart-body")).to_be_visible()
     large_el.get_by_role("button", name="Data", exact=True).click()

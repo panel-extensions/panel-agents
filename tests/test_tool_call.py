@@ -198,6 +198,54 @@ def test_dataframe_and_records_results_default_to_short_preview_with_toggle(stat
     assert rec_caption.object == "30 rows"
 
 
+def test_custom_dataframe_renderer_receives_max_items_and_hint(state):
+    from panel_agents.components.renderers import _RENDERERS, register_renderer
+
+    snapshot = list(_RENDERERS)
+    try:
+        register_renderer(lambda df, **_: pn.pane.Str(f"rows={len(df)}"), type=pd.DataFrame)
+
+        card = ToolCallCard(start(state, "t1"), state=state, max_items=500)
+        finish(state, pd.DataFrame({"a": range(200)}), "t1")
+        assert card._result[0].object == "rows=200"
+        assert card._hint.object == ""
+
+        capped = ToolCallCard(start(state, "t2"), state=state, max_items=100)
+        finish(state, pd.DataFrame({"a": range(200)}), "t2")
+        assert capped._result[0].object == "rows=100"
+        assert "100 of 200 rows" in capped._hint.object
+    finally:
+        _RENDERERS[:] = snapshot
+
+
+def test_non_table_results_are_truncated_before_output_format(state, monkeypatch):
+    from panel_agents.components import renderers, tool_call
+
+    real_output_format = renderers.output_format
+    seen = []
+
+    def spy(value):
+        seen.append(value)
+        return real_output_format(value)
+
+    monkeypatch.setattr(renderers, "output_format", spy)
+    monkeypatch.setattr(tool_call, "output_format", spy)
+
+    dict_card = ToolCallCard(start(state, "t1"), state=state, max_items=5)
+    finish(state, {f"k{i}": i for i in range(200)}, "t1")
+    assert len(seen) == 1
+    assert isinstance(seen[0], dict) and len(seen[0]) == 5
+    assert "5 of 200 keys" in dict_card._hint.object
+
+    seen.clear()
+    json_card = ToolCallCard(start(state, "t2"), state=state, max_chars=40)
+    payload = json.dumps({"a": "x" * 500})
+    finish(state, payload, "t2")
+    assert len(seen) == 1
+    assert isinstance(seen[0], str) and len(seen[0]) == 40
+    assert f"40 of {len(payload):,} characters" in json_card._hint.object
+
+
 def test_dataframe_result_renders_styled_table(state):
     card = ToolCallCard(start(state), state=state)
     finish(state, pd.DataFrame({"a": [1, 2]}))

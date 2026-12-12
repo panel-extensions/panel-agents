@@ -484,6 +484,13 @@ def _collapsible_dataframe(
     return pn.Column(pane, footer, sizing_mode="stretch_width", margin=0)
 
 
+def _uses_table_preview(value: Any) -> bool:
+    custom = next((r for r in _RENDERERS if r.applies is not None and r.applies(value)), None)
+    if custom is not None:
+        return custom.func is _render_records
+    return infer_kind(value) == "table"
+
+
 def render_output(
     value: Any,
     max_lines: int = 30,
@@ -506,10 +513,10 @@ def render_output(
             import pandas as pd
 
             return _collapsible_dataframe(
-                pd.DataFrame.from_records(value),
+                pd.DataFrame.from_records(value[:max_rows]),
                 preview_rows=preview_rows,
                 max_rows=max_rows,
-                total_rows=total_rows,
+                total_rows=len(value) if total_rows is None else total_rows,
                 **options,
             )
         return render(value, **options)
