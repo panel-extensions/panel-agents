@@ -200,6 +200,65 @@ def test_dragging_the_left_edge_resizes_the_drawer(page):
     expect(page.get_by_role("separator", name="Resize Helper")).to_be_attached()
 
 
+_EDGES = """() => {
+  const all = (sel, root = document, out = []) => {
+    root.querySelectorAll("*").forEach((el) => {
+      if (el.matches(sel)) out.push(el)
+      if (el.shadowRoot) all(sel, el.shadowRoot, out)
+    })
+    return out
+  }
+  const bar = all(".pa-drawer-handle")[0]
+  const host = bar.getRootNode().host
+  let paper = host
+  while (paper && !(paper.classList && paper.classList.contains("MuiDrawer-paper"))) {
+    const root = paper.getRootNode()
+    paper = paper.parentElement || (root !== paper ? root.host : null)
+  }
+  // The drawer's content: the frame's child other than the handle.
+  const content = [...host.parentElement.parentElement.children]
+    .map((wrapper) => wrapper.firstElementChild)
+    .find((el) => el && el !== host)
+  const box = paper.getBoundingClientRect()
+  return {
+    border: box.left + parseFloat(getComputedStyle(paper).borderLeftWidth),
+    content: content.getBoundingClientRect().left,
+    contentWidth: content.getBoundingClientRect().width,
+    inner: box.width - parseFloat(getComputedStyle(paper).borderLeftWidth),
+    line: getComputedStyle(bar, "::after").backgroundColor,
+  }
+}"""
+
+
+@pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
+def test_the_resize_handle_takes_no_space_beside_the_content(page, dark):
+    main = pmui.Paper(pmui.Typography("main"), sizing_mode="stretch_both")
+    drawer = AgentDrawer(state=RunState(), main=main, open=True, width=400)
+    page.set_viewport_size({"width": 1200, "height": 700})
+    serve_component(page, pmui.Page(main=[pmui.Column(drawer, height=600, sizing_mode="stretch_width")], dark_theme=dark))
+    paper = page.locator(".MuiDrawer-paper").first
+    wait_until(lambda: (paper.bounding_box() or {}).get("x") == 800, page)
+    edges = page.evaluate(_EDGES)
+    # The content starts at the drawer's border and fills it.
+    assert abs(edges["content"] - edges["border"]) <= 1
+    assert abs(edges["contentWidth"] - edges["inner"]) <= 1
+    # The handle shows only when hovered.
+    assert edges["line"] == "rgba(0, 0, 0, 0)"
+    handle = page.get_by_role("separator", name="Resize Assistant")
+    box = handle.bounding_box()
+    assert abs(box["x"] - edges["border"]) <= 1 and box["width"] <= 8
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    wait_until(lambda: _hit(page, x, y) == "pa-drawer-handle", page)
+    page.mouse.move(x, y)
+    wait_until(lambda: page.evaluate(_EDGES)["line"] != "rgba(0, 0, 0, 0)", page)
+    assert handle.evaluate("el => getComputedStyle(el).cursor") == "col-resize"
+    page.mouse.down()
+    page.mouse.move(x - 100, y, steps=5)
+    page.mouse.up()
+    wait_until(lambda: abs(drawer.width - 500) <= 2, page)
+    wait_until(lambda: abs(page.evaluate(_EDGES)["content"] - page.evaluate(_EDGES)["border"]) <= 1, page)
+
+
 def test_keyboard_resizing_keeps_to_the_bounds_and_tells_the_page(page):
     drawer = AgentDrawer(state=RunState(), open=True, width=400, min_resize_width=320, max_resize_ratio=0.5)
     page.set_viewport_size({"width": 1200, "height": 700})

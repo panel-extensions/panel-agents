@@ -243,13 +243,13 @@ class AgentDrawer(Viewer):
         self._content = pmui.Column(
             header, self._pending_bar, self._body, self._confirm, self._span_dialog, sizing_mode="stretch_both", margin=0, styles={"height": "100%"},
         )
-        # Along the drawer's left edge, beside its content.
+        # Over the drawer's left edge, so the content starts at the drawer's border.
         self._handle = DrawerResizeHandle(
             size=self.width, min_size=self.min_resize_width, max_ratio=self.max_resize_ratio,
             label=f"Resize {self.title}", margin=0, sizing_mode="stretch_height",
         )
         self._handle.param.watch(self._on_resized, "size")
-        self._frame = pmui.Row(sizing_mode="stretch_both", margin=0, styles={"height": "100%"})
+        self._frame = pmui.Row(sizing_mode="stretch_both", margin=0, styles={"height": "100%", "position": "relative"})
         self._sync_resizable()
 
         self._drawer = pmui.Drawer(
