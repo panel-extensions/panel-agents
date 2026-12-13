@@ -231,7 +231,7 @@ _EDGES = """() => {
 
 
 @pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
-def test_the_resize_handle_takes_no_space_beside_the_content(page, dark):
+def test_the_resize_handle_straddles_the_border_and_takes_no_space(page, dark):
     main = pmui.Paper(pmui.Typography("main"), sizing_mode="stretch_both")
     drawer = AgentDrawer(state=RunState(), main=main, open=True, width=400)
     page.set_viewport_size({"width": 1200, "height": 700})
@@ -246,17 +246,26 @@ def test_the_resize_handle_takes_no_space_beside_the_content(page, dark):
     assert edges["line"] == "rgba(0, 0, 0, 0)"
     handle = page.get_by_role("separator", name="Resize Assistant")
     box = handle.bounding_box()
-    assert abs(box["x"] - edges["border"]) <= 1 and box["width"] <= 8
-    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-    wait_until(lambda: _hit(page, x, y) == "pa-drawer-handle", page)
-    page.mouse.move(x, y)
+    # The hit area straddles the border.
+    assert box["x"] < edges["border"] < box["x"] + box["width"] and box["width"] <= 8
+    y = box["y"] + box["height"] / 2
+    edge = paper.evaluate("el => el.getBoundingClientRect().left")
+    for x in (edge - 2, edge, edge + 2):
+        wait_until(lambda: _hit(page, x, y) == "pa-drawer-handle", page)
+    page.mouse.move(edge, y)
     wait_until(lambda: page.evaluate(_EDGES)["line"] != "rgba(0, 0, 0, 0)", page)
     assert handle.evaluate("el => getComputedStyle(el).cursor") == "col-resize"
     page.mouse.down()
-    page.mouse.move(x - 100, y, steps=5)
+    page.mouse.move(edge - 100, y, steps=5)
     page.mouse.up()
     wait_until(lambda: abs(drawer.width - 500) <= 2, page)
-    wait_until(lambda: abs(page.evaluate(_EDGES)["content"] - page.evaluate(_EDGES)["border"]) <= 1, page)
+    wait_until(lambda: abs(paper.evaluate("el => el.getBoundingClientRect().left") - (edge - 100)) <= 2, page)
+
+    def aligned():
+        e = page.evaluate(_EDGES)
+        return abs(e["content"] - e["border"]) <= 1
+
+    wait_until(aligned, page)
 
 
 def test_keyboard_resizing_keeps_to_the_bounds_and_tells_the_page(page):

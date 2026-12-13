@@ -22,6 +22,10 @@ _TABS = ("chat", "artifacts", "approvals")
 
 # Keep modal titles, close buttons and body content on one shared 24px inset
 # with the close icon vertically centered on the title line.
+# The inline drawer's wrapper hides the paper as it slides in and out; clipping a few
+# pixels outside it keeps that while letting the resize handle reach past the border.
+_DRAWER_CLIP = "div:has(> .MuiDrawer-root) { overflow: clip !important; overflow-clip-margin: 4px; }"
+
 _DIALOG_SX = {
     "& .MuiDialogTitle-root": {
         "padding": "16px 12px 16px 24px",
@@ -258,7 +262,10 @@ class AgentDrawer(Viewer):
             # The inline drawer sets its own width (0 when closed); the row must neither grow nor shrink it.
             styles={"flex": "0 0 auto"},
             # On a phone narrower than the drawer it takes the screen's width rather than running off it.
-            sx={"maxWidth": "100vw"},
+            # The paper scrolls nothing itself (its body does), so it need not clip the resize handle,
+            # which reaches past the border; the inline wrapper still hides the sliding paper.
+            sx={"maxWidth": "100vw", "overflow": "visible"},
+            stylesheets=[_DRAWER_CLIP],
         )
         self._drawer.param.watch(self._on_drawer_open, "open")
 

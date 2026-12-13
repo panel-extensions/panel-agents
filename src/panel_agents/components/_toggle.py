@@ -254,15 +254,15 @@ class DrawerResizeHandle(JSComponent):
     }
     """
 
-    # Laid over the drawer's inner edge rather than beside its content, so the
-    # content starts at the drawer's border. The drawer's paper clips what
-    # overflows it, so the strip starts at the border instead of straddling it.
+    # Laid over the drawer's edge rather than beside its content, so the content
+    # starts at the drawer's border; the strip straddles the 1px border, 3px either
+    # side, with its line over the border. The drawer must not clip it.
     # Sized here rather than with ``width``: Panel adds a child's width to its
     # row's minimum width, which would keep a closed drawer that wide.
     _stylesheets = ["""
-    :host { position: absolute; top: 0; bottom: 0; left: 0; width: 6px; z-index: 2; cursor: col-resize; }
+    :host { position: absolute; top: 0; bottom: 0; left: -4px; width: 7px; z-index: 2; cursor: col-resize; }
     .pa-drawer-handle { position: relative; width: 100%; height: 100%; touch-action: none; outline: none; }
-    .pa-drawer-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 2px;
+    .pa-drawer-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px;
       background: transparent; transition: background-color 120ms; }
     .pa-drawer-handle:hover::after, .pa-drawer-handle:focus-visible::after, .pa-drawer-handle.dragging::after {
       background: var(--mui-palette-primary-main, #0072b5); }
