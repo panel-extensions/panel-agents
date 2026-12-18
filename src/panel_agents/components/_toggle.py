@@ -146,7 +146,10 @@ class DrawerResizeNotifier(JSComponent):
 
 class DrawerResizeHandle(JSComponent):
     """
-    A bar on the drawer's inner edge that resizes it when dragged.
+    A strip over the drawer's inner edge that resizes it when dragged.
+
+    It takes no space: it lies over the edge of the drawer's content and
+    shows a line in the theme's primary color on hover, focus or drag.
 
     While dragging, the drawer follows the pointer in the page; ``size`` is
     set once the pointer is released. With focus, the arrow keys resize it
@@ -251,14 +254,16 @@ class DrawerResizeHandle(JSComponent):
     }
     """
 
+    # Laid over the drawer's edge rather than beside its content, so the content
+    # starts at the drawer's border; the strip straddles the 1px border, 3px either
+    # side, with its line over the border. The drawer must not clip it.
     # Sized here rather than with ``width``: Panel adds a child's width to its
     # row's minimum width, which would keep a closed drawer that wide.
     _stylesheets = ["""
-    :host { cursor: col-resize; width: 8px; flex: none; }
-    .pa-drawer-handle { width: 8px; height: 100%; display: flex; align-items: center; justify-content: center;
-      touch-action: none; outline: none; }
-    .pa-drawer-handle::after { content: ""; width: 3px; height: 32px; border-radius: 2px;
-      background: var(--mui-palette-divider, rgba(0, 0, 0, 0.2)); }
+    :host { position: absolute; top: 0; bottom: 0; left: -4px; width: 7px; z-index: 2; cursor: col-resize; }
+    .pa-drawer-handle { position: relative; width: 100%; height: 100%; touch-action: none; outline: none; }
+    .pa-drawer-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px;
+      background: transparent; transition: background-color 120ms; }
     .pa-drawer-handle:hover::after, .pa-drawer-handle:focus-visible::after, .pa-drawer-handle.dragging::after {
       background: var(--mui-palette-primary-main, #0072b5); }
     """]
