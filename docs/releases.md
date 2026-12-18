@@ -1,5 +1,21 @@
 # Release Notes
 
+## 0.2.0
+
+Run UI components for agent apps, and visibility into what pydantic-ai-harness capabilities do during a run.
+
+### Added
+
+- **Run UI components:** `StepList`, `AnswerCard` and `Snackbar` for showing a run's steps, an answer with its data and SQL, and confirmations ([#78](https://github.com/panel-extensions/panel-agents/pull/78)). `AnswerCard` previews 10 rows of a table with a Show more toggle ([#79](https://github.com/panel-extensions/panel-agents/pull/79)).
+- **Guardrail verdicts:** blocked, retried, redacted and approval-gated calls are shown in the chat, recorded in a `GuardrailLog` and attached to the run's span ([#73](https://github.com/panel-extensions/panel-agents/pull/73)).
+- **Harness events:** `AgentRunner` surfaces pydantic-ai-harness events, injected notices and context usage, and calls an `ApprovalReviewer` already approved no longer show a card a person could deny ([#74](https://github.com/panel-extensions/panel-agents/pull/74)).
+- **Clarifying questions:** a `QuestionCard` answers `AskUser` questions in the chat instead of ending the run ([#75](https://github.com/panel-extensions/panel-agents/pull/75)).
+- **MCP OAuth:** an `httpx` auth for MCP clients that uses and refreshes stored per-user OAuth tokens ([#77](https://github.com/panel-extensions/panel-agents/pull/77)).
+
+### Fixed
+
+- **Model menu stacking:** the model picker's menu and tooltip render in the top layer, so later page content no longer covers them ([#76](https://github.com/panel-extensions/panel-agents/pull/76)).
+
 ## 0.1.3
 
 A fix for the drawer toggle on light app bars.
