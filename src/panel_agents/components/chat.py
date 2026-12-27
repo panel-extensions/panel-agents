@@ -56,7 +56,21 @@ textarea ~ div { align-items: flex-end !important; }
 div:has(> textarea) { min-width: 0; }
 .child-wrapper:has(> .agent-chat-mention) { flex: 0 1 auto; min-width: 0; }
 div:has(> textarea ~ div) ~ .MuiInputAdornment-positionEnd { align-self: flex-end; margin-bottom: -6px; }
+:host(.agent-chat-noticed) .MuiInputBase-root, :host(.agent-chat-noticed) .MuiOutlinedInput-notchedOutline {
+  border-top-left-radius: 0; border-top-right-radius: 0;
+}
 """
+
+
+def _margins(margin) -> tuple[int, int, int, int]:
+    """A Panel margin as (top, right, bottom, left)."""
+    if margin is None:
+        return (0, 0, 0, 0)
+    if isinstance(margin, int):
+        return (margin,) * 4
+    if len(margin) == 2:
+        return (margin[0], margin[1], margin[0], margin[1])
+    return tuple(margin)
 
 
 _TOKEN = re.compile(r"[\w./:-]+")
@@ -418,9 +432,11 @@ class AgentChat(Viewer):
     def _dock_notices(self):
         # Around the input's row rather than inside it: the feed's active_widget is that row's first object.
         row = self._feed._input_layout
-        # Inset from the input's edges like a tab on top of it, its last row tucked under the input's top edge.
-        self._notices.margin = (0, 20)
-        self._notices.styles = {"z-index": "1", "margin-bottom": "-14px"}
+        # Exactly as wide as the input and down to its top border, which then closes the stack's last row.
+        top, right, _, left = _margins(self._feed._widget.margin)
+        self._notices.margin = (0, right, 0, left)
+        self._notices.styles = {"z-index": "1", "margin-bottom": f"{-top}px"}
+        self._notices.param.watch(self._sync_notice_join, "items")
         # The column centres the input now; an auto inline margin would shrink the row to its content.
         row.styles = {**row.styles, "margin-inline": "0", "position": "relative", "z-index": "2"}
         self._feed._input_container.objects = [
@@ -429,6 +445,11 @@ class AgentChat(Viewer):
                 styles={"margin-inline": "auto"}, css_classes=["agent-chat-composer"],
             )
         ]
+
+    def _sync_notice_join(self, *_):
+        widget = self._feed._widget
+        classes = [c for c in widget.css_classes if c != "agent-chat-noticed"]
+        widget.css_classes = [*classes, "agent-chat-noticed"] if self._notices.items else classes
 
     def _drop_cleared_queued(self, *_):
         if self._queued is not None and _QUEUED_ID not in self._notices:

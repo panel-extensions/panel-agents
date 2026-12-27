@@ -49,11 +49,10 @@ const CSS = `
 .pa-ns-dot.sev-error { background: var(--mui-palette-error-main); }
 .pa-ns-more .MuiButton-root { text-transform: none; flex: none; }
 
-/* attached: one card on top of the composer, its last row tucked under the composer's top edge */
+/* attached: one card on top of the composer, whose top border closes the last row */
 .pa-ns.attached > :first-child, .pa-ns.attached .pa-ns-rows > :first-child { border-top-left-radius: 14px; border-top-right-radius: 14px; }
 .pa-ns.attached .pa-ns-rows > * + * { border-top-color: color-mix(in srgb, var(--pa-ns-line) 55%, transparent); }
 .pa-ns.attached .pa-ns-more { border-top-color: color-mix(in srgb, var(--pa-ns-line) 55%, transparent); }
-.pa-ns.attached > .pa-ns-more, .pa-ns.attached > .pa-ns-rows:last-child > :last-child { padding-bottom: 20px; }
 
 /* detached: separate floating cards */
 .pa-ns.detached { gap: 8px; position: absolute; bottom: 0; left: 0; transform: translateX(-50%);

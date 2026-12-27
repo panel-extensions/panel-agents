@@ -55,20 +55,33 @@ def test_stack_collapses_past_two_rows_and_keeps_group_order(page):
     expect(rows).to_have_count(2)
 
 
-def test_last_row_tucks_under_the_input(page):
-    chat = _chat(page)
+@pytest.mark.parametrize(("width", "dark"), [(420, False), (420, True), (360, False), (390, True)])
+def test_stack_is_flush_with_the_input(page, width, dark):
+    chat = _chat(page, width=width, dark=dark)
+    chat.notices.show("approval", APPROVAL, group="needs_you")
+    chat.notices.show("scope", SCOPE, group="needs_you")
     chat.notices.show("limit", LIMIT)
-    row = page.locator(".pa-ns-row")
-    expect(row).to_be_visible()
+    stack = page.locator(".pa-ns")
+    expect(page.locator(".pa-ns-more")).to_be_visible()
     composer = page.locator(".MuiInputBase-root").first
 
-    row_box, input_box = row.bounding_box(), composer.bounding_box()
-    assert row_box["y"] + row_box["height"] > input_box["y"]
-    assert row_box["x"] > input_box["x"]
-    assert row_box["x"] + row_box["width"] < input_box["x"] + input_box["width"]
-    # The text of the row stays above the input.
-    title_box = page.locator(".pa-ns-title").bounding_box()
-    assert title_box["y"] + title_box["height"] < input_box["y"]
+    def flush():
+        box, field = stack.bounding_box(), composer.bounding_box()
+        return (
+            abs(box["x"] - field["x"]) <= 0.5
+            and abs(box["width"] - field["width"]) <= 0.5
+            and abs(box["y"] + box["height"] - field["y"]) <= 0.5
+        )
+
+    wait_until(flush, page)
+    radius = composer.evaluate("e => getComputedStyle(e).borderTopLeftRadius")
+    assert radius == "0px"
+
+    chat.notices.clear("approval")
+    chat.notices.clear("scope")
+    chat.notices.clear("limit")
+    expect(stack).to_have_count(0)
+    wait_until(lambda: composer.evaluate("e => getComputedStyle(e).borderTopLeftRadius") != "0px", page)
 
 
 def test_dismiss_hides_until_content_changes_and_actions_reach_python(page):
