@@ -10,6 +10,7 @@ them in place in the browser.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import typing as t
 from collections.abc import Callable
@@ -39,6 +40,11 @@ class _Entry:
     @property
     def signature(self) -> str:
         return json.dumps(self.notice.to_dict(), sort_keys=True)
+
+    @property
+    def rev(self) -> str:
+        """Identifies the content the browser drew, so a click on a since-replaced row is ignored."""
+        return hashlib.sha1(f"{self.group}\0{self.signature}".encode()).hexdigest()[:12]
 
 
 class NoticeStack(CompiledComponent):
@@ -89,13 +95,7 @@ class NoticeStack(CompiledComponent):
     _rename = {"source": None, "groups": None}
 
     def __init__(self, **params):
-        if params.get("placement") == "detached":
-            # A zero-sized anchor: a wider host would raise the min-width of the layouts around it.
-            params.setdefault("sizing_mode", "fixed")
-            params.setdefault("width", 0)
-            params.setdefault("height", 0)
-        else:
-            params.setdefault("sizing_mode", "stretch_width")
+        params.update({k: v for k, v in self._placement_sizing(params.get("placement", "attached")).items() if k not in params})
         params.setdefault("margin", 0)
         super().__init__(**params)
         self._entries: dict[str, _Entry] = {}
@@ -106,6 +106,7 @@ class NoticeStack(CompiledComponent):
         self._sync_placement()
         self.param.watch(self._sync_placement, ["placement", "bottom"])
         self.param.watch(self._refresh, ["groups"])
+        self.param.watch(self._collapse_if_fits, ["max_visible"])
         self.param.watch(self._follow_source, ["source"])
         self._follow_source()
 
@@ -178,7 +179,7 @@ class NoticeStack(CompiledComponent):
             self.source.dismiss(id)
             return
         entry = self._entries.get(str(id))
-        if entry is None or not entry.dismissible:
+        if entry is None or not entry.dismissible or not self._is_shown(entry):
             return
         self._dismissed[entry.id] = entry.signature
         self._refresh()
@@ -199,7 +200,19 @@ class NoticeStack(CompiledComponent):
         stack = self.source if self.source is not None else self
         stack._action_callbacks.append(callback)
 
-    def _sync_placement(self, *_):
+    @staticmethod
+    def _placement_sizing(placement: str) -> dict[str, t.Any]:
+        if placement == "detached":
+            # A zero-sized anchor: a wider host would raise the min-width of the layouts around it.
+            return {"sizing_mode": "fixed", "width": 0, "height": 0}
+        return {"sizing_mode": "stretch_width", "width": None, "height": None}
+
+    def _sync_placement(self, *events):
+        names = {e.name for e in events}
+        if "placement" in names:
+            self.param.update(self._placement_sizing(self.placement))
+        if self.placement == "attached" and "placement" not in names:
+            return
         # Fixed on the host element itself: an ancestor with a transform or containment would anchor
         # a fixed element inside the component to that ancestor rather than to the viewport.
         floating = ("position", "left", "bottom", "z-index")
@@ -208,27 +221,33 @@ class NoticeStack(CompiledComponent):
             styles.update({"position": "fixed", "left": "50%", "bottom": f"{self.bottom}px", "z-index": "1300"})
         self.styles = styles
 
+    def _is_shown(self, entry: _Entry) -> bool:
+        return self._dismissed.get(entry.id) != entry.signature and entry.group in self.groups
+
+    def _collapse_if_fits(self, *_):
+        if len(self.items) <= self.max_visible and self.expanded:
+            self.expanded = False
+
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
 
     def _ordered(self) -> list[_Entry]:
         rank = {g: i for i, g in enumerate(self.groups)}
-        shown = [e for e in self._entries.values() if self._dismissed.get(e.id) != e.signature and e.group in rank]
+        shown = [e for e in self._entries.values() if self._is_shown(e)]
         return sorted(shown, key=lambda e: (rank[e.group], e.seq))
 
     def _refresh(self, *_):
         if self.source is not None:
             return
         items = [
-            {**e.notice.to_dict(), "id": e.id, "group": e.group, "dismissible": e.dismissible}
+            {**e.notice.to_dict(), "id": e.id, "group": e.group, "dismissible": e.dismissible, "rev": e.rev}
             for e in self._ordered()
         ]
         with param.edit_constant(self):
             self.items = items
         self.visible = bool(items)
-        if len(items) <= self.max_visible and self.expanded:
-            self.expanded = False
+        self._collapse_if_fits()
 
     def _follow_source(self, *events):
         if events and (old := events[0].old) is not None and self._source_watcher is not None:
@@ -237,13 +256,18 @@ class NoticeStack(CompiledComponent):
         if self.source is None:
             self._refresh()
             return
-        if not isinstance(self.source, NoticeStack):
-            raise TypeError(f"NoticeStack.source must be a NoticeStack, not {type(self.source).__name__}.")
+        stack = self.source
+        while stack is not None:
+            if stack is self:
+                self.source = None
+                raise ValueError("NoticeStack.source must not lead back to the stack itself.")
+            stack = stack.source
 
         def mirror(*_):
             with param.edit_constant(self):
                 self.items = list(self.source.items)
             self.visible = bool(self.items) and self._shown
+            self._collapse_if_fits()
 
         self._shown = getattr(self, "_shown", True)
         self._source_watcher = self.source.param.watch(mirror, "items")
@@ -259,10 +283,8 @@ class NoticeStack(CompiledComponent):
             return
         stack = self.source if self.source is not None else self
         entry = stack._entries.get(msg.get("id")) if isinstance(msg.get("id"), str) else None
-        if entry is None:
-            return
-        # Ignore clicks on a row whose notice was replaced after the browser drew it.
-        if msg.get("title") is not None and msg.get("title") != entry.notice.title:
+        # Ignore clicks on a row that was dismissed, hidden or replaced after the browser drew it.
+        if entry is None or not stack._is_shown(entry) or msg.get("rev") != entry.rev:
             return
         kind = msg.get("type")
         if kind == "dismiss":
@@ -289,5 +311,7 @@ class NoticeStack(CompiledComponent):
             for callback in list(stack._action_callbacks):
                 callback("action", payload)
 
+
+NoticeStack.param.source.class_ = NoticeStack
 
 __all__ = ["NOTICE_GROUPS", "NoticeStack"]

@@ -331,6 +331,7 @@ class AgentChat(Viewer):
         self._model_picker: ModelPicker | None = None
         self._notices = NoticeStack()
         self._queued: str | None = None
+        self._notices.param.watch(self._drop_cleared_queued, "items")
         if not self.readonly:
             self._dock_notices()
             self._feed._widget.on_action("stop", self._on_stop)
@@ -429,6 +430,10 @@ class AgentChat(Viewer):
             )
         ]
 
+    def _drop_cleared_queued(self, *_):
+        if self._queued is not None and _QUEUED_ID not in self._notices:
+            self._queued = None
+
     def _set_queued(self, text: str | None):
         self._queued = text
         if text is None:
@@ -504,16 +509,17 @@ class AgentChat(Viewer):
         text = text.strip()
         if not text:
             return
-        if self.state.running:
-            if self.queue_while_running and not self.readonly:
-                if self.mentions:
-                    text = " ".join([*dict.fromkeys(mention.written for mention in self.mentions), text])
-                    self.mentions = []
-                self._set_queued(text)
+        if self.state.running and not (self.queue_while_running and not self.readonly):
             return
         if self.mentions and not self.readonly:
             text = " ".join([*dict.fromkeys(mention.written for mention in self.mentions), text])
             self.mentions = []
+        if self.state.running:
+            self._set_queued(text)
+            return
+        await self._dispatch(text)
+
+    async def _dispatch(self, text: str):
         if self.runner is not None:
             result = self.runner.run(text)
         elif self.callback is not None:
@@ -538,6 +544,7 @@ class AgentChat(Viewer):
         pn.state.execute(run)
 
     def _on_stop(self, *_):
+        self.cancel_queued()
         cancel = getattr(self.runner, "cancel", None)
         if callable(cancel):
             cancel()
@@ -548,12 +555,12 @@ class AgentChat(Viewer):
         # Only sending waits for the run: a disabled input would lose its focus
         # and its text, and the user could not type the next message meanwhile.
         self._feed._widget.disabled_enter = self.state.running and not self.queue_while_running
-        if not self.state.running and self._queued is not None:
+        if not self.state.running and self._queued is not None and _QUEUED_ID in self._notices:
             text = self._queued
             self._set_queued(None)
 
             async def run():
-                await self.submit(text)
+                await self._dispatch(text)
 
             pn.state.execute(run)
 

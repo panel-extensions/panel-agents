@@ -33,10 +33,9 @@ const CSS = `
   min-width: 0; font-size: 0.8125rem; }
 .pa-ns-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .pa-ns-actions .MuiButton-root { text-transform: none; white-space: nowrap; padding-top: 2px; padding-bottom: 2px; }
-.pa-ns-under { display: none; }
 .pa-ns-close { flex: none; }
 .pa-ns-details { position: relative; margin: 4px 0 2px 30px; }
-.pa-ns-details pre { margin: 0; padding-right: 36px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px;
+.pa-ns-details pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px;
   overflow: auto; font-family: monospace; font-size: 0.8125rem; color: var(--mui-palette-text-secondary); }
 .pa-ns-more { display: flex; align-items: center; gap: 8px; box-sizing: border-box; background: var(--pa-ns-paper);
   border: 1px solid var(--pa-ns-line); border-bottom: 0; padding: 2px 6px 2px 12px; min-height: 34px;
@@ -67,8 +66,10 @@ const CSS = `
 
 /* narrow: the description gives way and actions wrap under the title */
 @container (max-width: 480px) {
-  .pa-ns-row.has-actions .pa-ns-main .pa-ns-actions { display: none; }
-  .pa-ns-row.has-actions .pa-ns-under { display: flex; flex-wrap: wrap; margin: 0 0 2px 30px; }
+  .pa-ns-row.has-actions .pa-ns-main { flex-wrap: wrap; row-gap: 0; }
+  .pa-ns-row.has-actions .pa-ns-text { flex-basis: 0; }
+  .pa-ns-row.has-actions .pa-ns-actions { order: 1; flex: 1 0 100%; flex-wrap: wrap; box-sizing: border-box;
+    padding: 0 0 2px 30px; }
 }
 @container (max-width: 400px) {
   .pa-ns-desc { display: none; }
@@ -79,13 +80,13 @@ function Icon({name, className = ""}) {
   return <span className={`pa-icon ${className}`} aria-hidden="true">{name}</span>
 }
 
-function ActionButton({action, primary, onClick}) {
+function ActionButton({action, onClick}) {
   const [anchor, setAnchor] = useState(null)
   const button = (
     <Button
       className="pa-ns-action"
       size="small"
-      variant={action.variant || (primary ? "contained" : "text")}
+      variant={action.variant || "outlined"}
       disableElevation
       startIcon={action.icon ? <Icon name={action.icon}/> : undefined}
       endIcon={action.menu?.length ? <Icon name="arrow_drop_down"/> : undefined}
@@ -136,7 +137,7 @@ function Actions({notice, onAction}) {
   return (
     <div className="pa-ns-actions">
       {shown.map(({action, index}) => (
-        <ActionButton key={index} action={action} primary={index === 0} onClick={(item) => onAction(index, item)}/>
+        <ActionButton key={index} action={action} onClick={(item) => onAction(index, item)}/>
       ))}
       {rest.length ? <OverflowMenu actions={rest} onAction={onAction}/> : null}
     </div>
@@ -177,7 +178,6 @@ function Row({notice, send}) {
           </IconButton>
         ) : null}
       </div>
-      {hasActions ? <div className="pa-ns-under"><Actions notice={notice} onAction={onAction}/></div> : null}
       {details && notice.details ? (
         <div className="pa-ns-details"><pre>{notice.details}</pre></div>
       ) : null}
@@ -208,7 +208,7 @@ export function render({model}) {
             <Row
               key={notice.id}
               notice={notice}
-              send={(msg) => model.send_msg({...msg, id: notice.id, title: notice.title})}
+              send={(msg) => model.send_msg({...msg, id: notice.id, rev: notice.rev})}
             />
           ))}
         </div>

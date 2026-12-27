@@ -4,11 +4,20 @@ import asyncio
 
 import pytest
 
-from panel_agents import AgentChat, AgentDrawer, Notice, NoticeAction, NoticeStack, RunState
+from panel_agents import AgentChat, AgentDrawer, Mention, Notice, NoticeAction, NoticeStack, RunState
 
 
 def _ids(stack):
     return [item["id"] for item in stack.items]
+
+
+def _rev(stack, id):
+    return next(item["rev"] for item in stack.items if item["id"] == id)
+
+
+def _send(stack, type, id, **msg):
+    """Send a browser message for the row drawn under *id*, as the row's click would."""
+    stack._handle_msg({"type": type, "id": id, "rev": _rev(stack, id), **msg})
 
 
 def test_groups_keep_fixed_order_and_arrival_order_within_a_group():
@@ -79,7 +88,7 @@ def test_clear_by_id_group_and_all():
 def test_dismiss_hides_until_content_changes():
     stack = NoticeStack()
     stack.show("limit", Notice(title="Limit reached", text="Using a fallback"))
-    stack._handle_msg({"type": "dismiss", "id": "limit", "title": "Limit reached"})
+    _send(stack, "dismiss", "limit")
     assert stack.items == []
     assert "limit" in stack
 
@@ -103,7 +112,7 @@ def test_cleared_notice_shows_again_after_dismissal():
 def test_not_dismissible_ignores_dismiss():
     stack = NoticeStack()
     stack.show("wait", Notice(title="Reconnecting"), dismissible=False)
-    stack._handle_msg({"type": "dismiss", "id": "wait", "title": "Reconnecting"})
+    _send(stack, "dismiss", "wait")
 
     assert _ids(stack) == ["wait"]
     assert stack.items[0]["dismissible"] is False
@@ -116,8 +125,8 @@ def test_actions_reach_notice_and_stack_callbacks():
     actions = (NoticeAction(label="Retry"), NoticeAction(label="Model", menu=("a", "b")), NoticeAction(label="Why", details=True))
     stack.show("failed", Notice(title="Failed", severity="error", actions=actions), group="needs_you", on_action=own.append)
 
-    stack._handle_msg({"type": "action", "id": "failed", "title": "Failed", "action": 0, "item": None})
-    stack._handle_msg({"type": "action", "id": "failed", "title": "Failed", "action": 1, "item": 1})
+    _send(stack, "action", "failed", action=0, item=None)
+    _send(stack, "action", "failed", action=1, item=1)
 
     assert [p["label"] for p in own] == ["Retry", "Model"]
     assert own[1] == {"type": "action", "id": "failed", "group": "needs_you", "action": 1, "label": "Model", "item": 1}
@@ -125,12 +134,13 @@ def test_actions_reach_notice_and_stack_callbacks():
 
 
 @pytest.mark.parametrize("msg", [
-    {"type": "action", "id": "failed", "title": "Failed", "action": 5, "item": None},
-    {"type": "action", "id": "failed", "title": "Failed", "action": 1, "item": None},
-    {"type": "action", "id": "failed", "title": "Failed", "action": 0, "item": 0},
-    {"type": "action", "id": "failed", "title": "Failed", "action": 2, "item": None},
-    {"type": "action", "id": "failed", "title": "Old title", "action": 0, "item": None},
-    {"type": "action", "id": "gone", "title": "Failed", "action": 0, "item": None},
+    {"type": "action", "id": "failed", "action": 5, "item": None},
+    {"type": "action", "id": "failed", "action": 1, "item": None},
+    {"type": "action", "id": "failed", "action": 0, "item": 0},
+    {"type": "action", "id": "failed", "action": 2, "item": None},
+    {"type": "action", "id": "failed", "action": 0, "item": None, "rev": "stale"},
+    {"type": "action", "id": "failed", "action": 0, "item": None, "rev": None},
+    {"type": "action", "id": "gone", "action": 0, "item": None},
     {"type": "action", "id": 3, "action": 0},
     "not a dict",
 ])
@@ -139,10 +149,53 @@ def test_invalid_messages_are_ignored(msg):
     seen = []
     actions = (NoticeAction(label="Retry"), NoticeAction(label="Model", menu=("a",)), NoticeAction(label="Why", details=True))
     stack.show("failed", Notice(title="Failed", actions=actions), on_action=seen.append)
+    if isinstance(msg, dict) and "rev" not in msg:
+        msg = {**msg, "rev": _rev(stack, "failed")}
 
     stack._handle_msg(msg)
 
     assert seen == []
+
+
+@pytest.mark.parametrize("replacement", [
+    Notice(title="Add", actions=(NoticeAction(label="Add table_b"),)),
+    Notice(title="Add", key="b", actions=(NoticeAction(label="Add table_a"),)),
+    Notice(title="Add", severity="warning", actions=(NoticeAction(label="Add table_a"),)),
+])
+def test_click_on_a_replaced_row_is_ignored(replacement):
+    stack = NoticeStack()
+    seen = []
+    stack.show("add", Notice(title="Add", actions=(NoticeAction(label="Add table_a"),)), on_action=seen.append)
+    drawn = _rev(stack, "add")
+    stack.show("add", replacement, on_action=seen.append)
+
+    stack._handle_msg({"type": "action", "id": "add", "rev": drawn, "action": 0, "item": None})
+    assert seen == []
+    _send(stack, "action", "add", action=0, item=None)
+    assert [p["label"] for p in seen] == [replacement.actions[0].label]
+
+
+def test_dismissed_or_hidden_notice_ignores_clicks_and_second_dismissal():
+    stack = NoticeStack()
+    calls = []
+    stack.on_action(lambda kind, payload: calls.append(kind))
+    stack.show(
+        "a", Notice(title="A", actions=(NoticeAction(label="Go"),)),
+        on_action=lambda p: calls.append("own_action"), on_dismiss=lambda p: calls.append("own_dismiss"),
+    )
+    rev = _rev(stack, "a")
+    stack.dismiss("a")
+    stack.dismiss("a")
+    stack._handle_msg({"type": "dismiss", "id": "a", "rev": rev})
+    stack._handle_msg({"type": "action", "id": "a", "rev": rev, "action": 0, "item": None})
+    assert calls == ["own_dismiss", "dismiss"]
+
+    stack.show("b", Notice(title="B", actions=(NoticeAction(label="Go"),)), group="needs_you", on_action=calls.append)
+    rev = _rev(stack, "b")
+    stack.groups = ["environment"]
+    stack._handle_msg({"type": "action", "id": "b", "rev": rev, "action": 0, "item": None})
+    stack.dismiss("b")
+    assert calls == ["own_dismiss", "dismiss"]
 
 
 def test_dismiss_runs_callbacks():
@@ -150,7 +203,7 @@ def test_dismiss_runs_callbacks():
     own, seen = [], []
     stack.on_action(lambda kind, payload: seen.append(kind))
     stack.show("a", Notice(title="A"), on_dismiss=own.append)
-    stack._handle_msg({"type": "dismiss", "id": "a", "title": "A"})
+    _send(stack, "dismiss", "a")
 
     assert own == [{"type": "dismiss", "id": "a", "group": "environment"}]
     assert seen == ["dismiss"]
@@ -175,10 +228,10 @@ def test_following_stack_mirrors_and_delegates():
     assert follower.items == source.items
     assert follower.visible
 
-    follower._handle_msg({"type": "action", "id": "a", "title": "A", "action": 0, "item": None})
+    _send(follower, "action", "a", action=0, item=None)
     assert seen[0]["label"] == "Undo"
 
-    follower._handle_msg({"type": "dismiss", "id": "a", "title": "A"})
+    _send(follower, "dismiss", "a")
     assert source.items == [] and follower.items == []
 
     follower.show("b", Notice(title="B"))
@@ -186,6 +239,89 @@ def test_following_stack_mirrors_and_delegates():
     follower._set_shown(False)
     assert not follower.visible
     assert follower.items == source.items
+
+
+def test_follower_delegates_clear_get_and_dismiss():
+    source = NoticeStack()
+    follower = NoticeStack(source=source, placement="detached")
+    follower.show("a", Notice(title="A"))
+    follower.show("b", Notice(title="B"))
+
+    assert follower.get("a").title == "A"
+    assert follower.get("missing") is None
+    assert "a" in follower
+    follower.dismiss("a")
+    assert _ids(source) == ["b"]
+    follower.clear("b")
+    assert source.items == [] and follower.items == []
+
+
+def test_follower_collapses_when_overflow_ends_and_on_max_visible():
+    source = NoticeStack()
+    follower = NoticeStack(source=source, placement="detached")
+    for i in "abc":
+        source.show(i, Notice(title=i))
+    follower.expanded = True
+    source.clear("b")
+    source.clear("c")
+    assert not follower.expanded
+
+    source.show("b", Notice(title="b"))
+    source.show("c", Notice(title="c"))
+    follower.expanded = True
+    follower.max_visible = 3
+    assert not follower.expanded
+
+
+def test_follower_rewires_to_a_new_source():
+    first, second = NoticeStack(), NoticeStack()
+    follower = NoticeStack(source=first)
+    first.show("a", Notice(title="A"))
+    follower.source = second
+    second.show("b", Notice(title="B"))
+    first.show("c", Notice(title="C"))
+
+    assert _ids(follower) == ["b"]
+    follower.groups = ["needs_you"]
+    assert _ids(follower) == ["b"]
+    follower.source = None
+    assert follower.items == []
+
+
+@pytest.mark.parametrize("cycle", ["self", "mutual"])
+def test_source_cycles_are_refused(cycle):
+    a = NoticeStack()
+    b = NoticeStack(source=a)
+    with pytest.raises(ValueError, match="lead back"):
+        if cycle == "self":
+            a.source = a
+        else:
+            a.source = b
+    assert a.source is None
+    a.show("x", Notice(title="X"))
+    assert _ids(b) == ["x"]
+
+
+def test_source_must_be_a_notice_stack():
+    stack = NoticeStack()
+    with pytest.raises(ValueError):
+        stack.source = RunState()
+    assert stack.source is None
+
+
+def test_placement_can_change_at_runtime():
+    stack = NoticeStack()
+    stack.styles = {"z-index": "1", "margin-bottom": "-14px"}
+    stack.bottom = 40
+    assert stack.styles == {"z-index": "1", "margin-bottom": "-14px"}
+
+    stack.placement = "detached"
+    assert (stack.sizing_mode, stack.width, stack.height) == ("fixed", 0, 0)
+    assert stack.styles["position"] == "fixed" and stack.styles["bottom"] == "40px"
+
+    stack.placement = "attached"
+    assert stack.sizing_mode == "stretch_width"
+    assert "position" not in stack.styles and stack.styles["margin-bottom"] == "-14px"
 
 
 def test_agent_chat_docks_notices_above_input():
@@ -221,7 +357,7 @@ def test_agent_chat_queued_question_cancelled_by_dismiss():
     asyncio.run(chat.submit("later"))
     item = chat.notices.items[0]
 
-    chat.notices._handle_msg({"type": "dismiss", "id": item["id"], "title": item["title"]})
+    _send(chat.notices, "dismiss", item["id"])
 
     assert chat.queued is None
     assert chat.notices.items == []
@@ -273,3 +409,77 @@ def test_drawer_shows_chat_notices_detached_while_closed():
     assert not detached.visible
     drawer.open = False
     assert detached.visible
+
+
+def _queued_chat(monkeypatch, **params):
+    import panel as pn
+
+    sent = []
+    state = RunState()
+    chat = AgentChat(state=state, callback=sent.append, add_user_message=False, queue_while_running=True, **params)
+    monkeypatch.setattr(pn.state, "execute", lambda fn: asyncio.run(fn()))
+    state.running = True
+    return chat, state, sent
+
+
+def test_agent_chat_cancel_queued():
+    state = RunState()
+    chat = AgentChat(state=state, callback=lambda text: None, queue_while_running=True)
+    state.running = True
+    asyncio.run(chat.submit("later"))
+    chat.cancel_queued()
+
+    assert chat.queued is None
+    assert chat.notices.items == []
+
+
+@pytest.mark.parametrize("clear", [{"id": "agent-chat-queued"}, {"group": "needs_you"}, {}])
+def test_agent_chat_clearing_the_queued_notice_drops_the_question(monkeypatch, clear):
+    chat, state, sent = _queued_chat(monkeypatch)
+    asyncio.run(chat.submit("ghost question"))
+
+    chat.notices.clear(**clear)
+    assert chat.queued is None
+    state.running = False
+    assert sent == []
+
+
+def test_agent_chat_queued_question_keeps_its_mentions_only(monkeypatch):
+    chat, state, sent = _queued_chat(monkeypatch)
+    chat.mentions = [Mention("TableA")]
+    asyncio.run(chat.submit("plot it"))
+    assert chat.mentions == []
+    assert chat.queued == "@TableA plot it"
+
+    chat.mentions = [Mention("TableB")]
+    state.running = False
+
+    assert sent == ["@TableA plot it"]
+    assert [m.label for m in chat.mentions] == ["TableB"]
+
+
+def test_agent_chat_stop_drops_the_queued_question(monkeypatch):
+    class Runner:
+        def __init__(self, state):
+            self.state, self.runs = state, []
+
+        def run(self, text):
+            self.runs.append(text)
+
+        def cancel(self):
+            self.state.running = False
+
+    state = RunState()
+    runner = Runner(state)
+    import panel as pn
+
+    monkeypatch.setattr(pn.state, "execute", lambda fn: asyncio.run(fn()))
+    chat = AgentChat(state=state, runner=runner, queue_while_running=True)
+    state.running = True
+    asyncio.run(chat.submit("queued before stop"))
+
+    chat._on_stop()
+
+    assert runner.runs == []
+    assert chat.queued is None
+    assert chat.notices.items == []
