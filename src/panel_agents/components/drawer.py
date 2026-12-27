@@ -22,6 +22,10 @@ _TABS = ("chat", "artifacts", "approvals")
 
 # Keep modal titles, close buttons and body content on one shared 24px inset
 # with the close icon vertically centered on the title line.
+# The inline drawer's wrapper hides the paper as it slides in and out; clipping a few
+# pixels outside it keeps that while letting the resize handle reach past the border.
+_DRAWER_CLIP = "div:has(> .MuiDrawer-root) { overflow: clip !important; overflow-clip-margin: 4px; }"
+
 _DIALOG_SX = {
     "& .MuiDialogTitle-root": {
         "padding": "16px 12px 16px 24px",
@@ -243,13 +247,13 @@ class AgentDrawer(Viewer):
         self._content = pmui.Column(
             header, self._pending_bar, self._body, self._confirm, self._span_dialog, sizing_mode="stretch_both", margin=0, styles={"height": "100%"},
         )
-        # Along the drawer's left edge, beside its content.
+        # Over the drawer's left edge, so the content starts at the drawer's border.
         self._handle = DrawerResizeHandle(
             size=self.width, min_size=self.min_resize_width, max_ratio=self.max_resize_ratio,
             label=f"Resize {self.title}", margin=0, sizing_mode="stretch_height",
         )
         self._handle.param.watch(self._on_resized, "size")
-        self._frame = pmui.Row(sizing_mode="stretch_both", margin=0, styles={"height": "100%"})
+        self._frame = pmui.Row(sizing_mode="stretch_both", margin=0, styles={"height": "100%", "position": "relative"})
         self._sync_resizable()
 
         self._drawer = pmui.Drawer(
@@ -258,7 +262,10 @@ class AgentDrawer(Viewer):
             # The inline drawer sets its own width (0 when closed); the row must neither grow nor shrink it.
             styles={"flex": "0 0 auto"},
             # On a phone narrower than the drawer it takes the screen's width rather than running off it.
-            sx={"maxWidth": "100vw"},
+            # The paper scrolls nothing itself (its body does), so it need not clip the resize handle,
+            # which reaches past the border; the inline wrapper still hides the sliding paper.
+            sx={"maxWidth": "100vw", "overflow": "visible"},
+            stylesheets=[_DRAWER_CLIP],
         )
         self._drawer.param.watch(self._on_drawer_open, "open")
 
