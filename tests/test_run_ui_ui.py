@@ -1,5 +1,6 @@
 """Playwright UI tests for StepList, AnswerCard and Snackbar."""
 
+import re
 import time
 
 import pandas as pd
@@ -34,11 +35,12 @@ def cleanup_servers():
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
-def test_step_list_expands_fires_actions_and_renders_notices(page, theme):
+def test_step_list_summary_variant_expands_fires_actions_and_renders_notices(page, theme):
     page.emulate_media(color_scheme=theme)
     toggles = []
     actions = []
     steps = StepList(
+        variant="summary",
         summary="Looked at sales · drew a chart",
         note="1 failed and was fixed",
         status="success",
@@ -123,10 +125,12 @@ def test_step_list_expands_fires_actions_and_renders_notices(page, theme):
     ]
 
 
-def test_step_list_running_ticks_in_browser_and_shows_placeholder(page):
+@pytest.mark.parametrize(("variant", "timer"), [("summary", ".pa-step-time"), ("log", ".pa-row-time")])
+def test_step_list_running_ticks_in_browser_and_shows_placeholder(page, variant, timer):
     started = time.time() - 1.2
     steps = StepList(
-        summary="Working · step 1",
+        variant=variant,
+        summary="Working · step 1" if variant == "summary" else "",
         status="running",
         started=started,
         open=True,
@@ -136,12 +140,121 @@ def test_step_list_running_ticks_in_browser_and_shows_placeholder(page):
     serve_component(page, pmui.Page(main=[steps]))
 
     expect(page.locator(".pa-answer-placeholder")).to_be_visible()
-    time_el = page.locator(".pa-step-time").first
-    expect(time_el).to_be_visible()
-    first = time_el.inner_text()
-    page.wait_for_timeout(350)
-    second = time_el.inner_text()
-    assert first != second
+    time_el = page.locator(timer).first
+    expect(time_el).to_have_text(re.compile(r"\d"))
+    expect(time_el).not_to_have_text(time_el.inner_text())
+
+
+def _work_log_steps():
+    return [
+        StepItem(id="s1", label="Read the dashboard", duration=0.004, details="read_dashboard"),
+        StepItem(
+            id="s2",
+            label="Couldn't draw the chart",
+            status="failed",
+            detail="as top_states",
+            duration=0.004,
+            details="add_node\ncomponent: top_states_chart",
+            error="Refused: unknown component 'top_states_chart'.",
+            note="Retried in a later step, which succeeded.",
+        ),
+        *(StepItem(id=f"s{i}", label=f"Looked at table {i}", duration=0.01) for i in range(3, 7)),
+        StepItem(
+            id="s7",
+            label="Changed top_makers",
+            detail="top_n 8 → 6",
+            duration=0.019,
+            details="set_config top_makers",
+            diff="- top_n: 8\n+ top_n: 6",
+        ),
+        StepItem(
+            id="s8",
+            label="Ran a query",
+            detail="6 rows",
+            duration=0.2,
+            code="SELECT manufacturer FROM turbines",
+            action_label="SQL on card",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_step_list_log_pins_failures_folds_rows_and_opens_details(page, theme):
+    page.emulate_media(color_scheme=theme)
+    actions = []
+    steps = StepList(
+        summary="Drew a chart, adjusted it",
+        note="1 refused, retried",
+        status="success",
+        duration=4.9,
+        steps=_work_log_steps(),
+        model_label="gpt-5 · 8 model calls",
+        model_calls=["gpt-5 · 1,200 in · 340 out · 1.1 s"],
+        show_trace=True,
+    )
+    steps.on_action(lambda kind, msg: actions.append((kind, msg)))
+    serve_component(page, pmui.Page(main=[steps], dark_theme=(theme == "dark")))
+
+    header = page.get_by_role("button", name="Worked for 4.9 s · 8 steps · drew a chart, adjusted it, 1 refused, retried, expand")
+    expect(header).to_be_visible()
+    assert header.bounding_box()["height"] <= 32
+
+    # Collapsed, only the failed step stays visible, with its reason and note.
+    expect(page.locator(".pa-row")).to_have_count(1)
+    expect(page.locator(".pa-log-pinned .pa-row-error")).to_have_text("Refused: unknown component 'top_states_chart'.")
+    expect(page.locator(".pa-log-pinned .pa-row-note")).to_have_text("Retried in a later step, which succeeded.")
+
+    # Opened, the earliest successful step folds away; the failed one stays.
+    header.click()
+    wait_until(lambda: steps.open is True, page)
+    expect(page.locator(".pa-row")).to_have_count(7)
+    expect(page.locator(".pa-row-label", has_text="Read the dashboard")).to_have_count(0)
+    for row in page.locator(".pa-row-head").all():
+        assert row.bounding_box()["height"] <= 26
+    page.get_by_role("button", name="1 earlier step").click()
+    expect(page.locator(".pa-row")).to_have_count(8)
+
+    # Row details open from the keyboard and show arguments, diff and code.
+    diff_row = page.get_by_role("button", name="Changed top_makers. top_n 8 → 6")
+    diff_row.focus()
+    page.keyboard.press("Enter")
+    expect(diff_row).to_have_attribute("aria-expanded", "true")
+    expect(page.locator(".pa-diff-del")).to_have_text("- top_n: 8")
+    expect(page.locator(".pa-diff-add")).to_have_text("+ top_n: 6")
+    page.get_by_role("button", name="Couldn't draw the chart. as top_states. failed").click()
+    expect(page.locator(".pa-row-details", has_text="component: top_states_chart")).to_be_visible()
+    expect(page.locator(".pa-row-box-note")).to_have_text("Retried in a later step, which succeeded.")
+    page.get_by_role("button", name="Ran a query. 6 rows").click()
+    expect(page.locator(".pa-row-code")).to_have_text("SELECT manufacturer FROM turbines")
+    page.get_by_role("button", name="SQL on card").click()
+
+    page.get_by_role("button", name="Show model calls").click()
+    expect(page.locator(".pa-model-call-list")).to_contain_text("1,200 in")
+    page.get_by_role("button", name="Open trace").click()
+
+    wait_until(lambda: len(actions) == 2, page)
+    assert actions == [("step_action", {"type": "step_action", "step": "s8"}), ("trace", {"type": "trace"})]
+
+
+@pytest.mark.parametrize("width", [360, 390])
+def test_step_list_log_header_stays_on_one_line_when_narrow(page, width):
+    page.set_viewport_size({"width": width, "height": 800})
+    steps = StepList(
+        summary="Looked at the tables, read three columns of turbines, drew a chart and ran one query",
+        note="1 refused, retried",
+        status="success",
+        duration=12.3,
+        steps=_work_log_steps(),
+    )
+    serve_component(page, pmui.Page(main=[steps]))
+
+    header = page.locator(".pa-log-head")
+    expect(header).to_be_visible()
+    box = header.bounding_box()
+    assert box["height"] <= 32
+    assert box["x"] + box["width"] <= width
+    note = page.locator(".pa-log-note").bounding_box()
+    assert note["x"] + note["width"] <= width
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
@@ -399,3 +512,28 @@ def test_answer_card_expanded_preview_paints_every_row_without_a_blank_band(page
     expect(rows).to_have_count(10)
     expect(card_el.locator(".pa-answer-table-foot-text")).to_have_text("Showing 10 of 1,234 rows")
     wait_until(lambda: abs(gap_below_content()) <= 2, page)
+
+
+@pytest.mark.parametrize("variant", ["summary", "log"])
+def test_step_list_running_icons_stay_icon_sized(page, variant):
+    page.set_viewport_size({"width": 360, "height": 800})
+    started = time.time()
+    steps = StepList(
+        variant=variant,
+        summary="Working · step 1",
+        status="running",
+        started=started,
+        open=True,
+        steps=[StepItem(id="s1", label="Running query", status="running", started=started)],
+    )
+    serve_component(page, pmui.Page(main=[steps]))
+
+    spinners = page.locator(".pa-spinner")
+    expect(spinners).to_have_count(2)
+    for spinner in spinners.all():
+        box = spinner.bounding_box()
+        assert box["width"] <= 24
+        assert box["height"] <= 24
+    header = page.get_by_role("button", name=re.compile(r"^Working"))
+    box = header.bounding_box()
+    assert box["x"] + box["width"] <= 360

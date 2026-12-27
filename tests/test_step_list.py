@@ -64,6 +64,39 @@ def test_step_item_coercion_and_serialization():
     }
 
 
+def test_step_item_details_diff_and_note_round_trip():
+    spec = {
+        "id": "s3",
+        "label": "Changed top_makers",
+        "status": "failed",
+        "details": "set_config top_makers",
+        "diff": "- top_n: 8\n+ top_n: 6",
+        "note": "Retried in a later step, which succeeded.",
+    }
+    step = StepItem.coerce(spec)
+    assert (step.details, step.diff, step.note) == (spec["details"], spec["diff"], spec["note"])
+    assert step.to_dict() == spec
+    assert "details" not in StepItem(id="s4", label="Plain").to_dict()
+
+
+def test_step_list_defaults_to_the_log_variant_and_sends_its_options():
+    view = StepList(steps=[StepItem(id="s1", label="Read the dashboard", details="read_dashboard")])
+    assert view.variant == "log"
+    assert view.max_rows == 6
+    data = view.get_root().data
+    assert data.variant == "log"
+    assert data.max_rows == 6
+    assert data.steps == [{"id": "s1", "label": "Read the dashboard", "status": "success", "details": "read_dashboard"}]
+
+    legacy = StepList(variant="summary", max_rows=0)
+    assert legacy.get_root().data.variant == "summary"
+    assert legacy.get_root().data.max_rows == 0
+    with pytest.raises(ValueError):
+        StepList(variant="cards")
+    with pytest.raises(ValueError):
+        StepList(max_rows=-1)
+
+
 def test_step_item_rejects_invalid_status_or_type():
     with pytest.raises(ValueError, match="StepItem.status"):
         StepItem(id="s1", label="x", status="unknown")
@@ -233,10 +266,10 @@ def test_docs_step_group_folds_agent_chat_calls_into_a_step_list():
     assert isinstance(row, namespace["StepListGroup"])
     assert row.expanded is False
     steps = row.steps
-    assert steps.summary == "2 steps"
     assert steps.status == "success"
-    assert [(s.id, s.label, s.status, s.duration) for s in steps.steps] == [
-        ("a", "read", "success", 1.0),
-        ("b", "list", "success", 1.0),
+    assert steps.open is False
+    assert [(s.id, s.label, s.status, s.duration, s.details) for s in steps.steps] == [
+        ("a", "read", "success", 1.0, "{}"),
+        ("b", "list", "success", 1.0, "{}"),
     ]
     assert not any(chat._messages[id(state.tool_calls[c])].visible for c in "ab")

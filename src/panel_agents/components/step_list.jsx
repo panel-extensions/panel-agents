@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useState} from "react"
-import {Box, Button, IconButton, Menu, MenuItem, Tooltip} from "@mui/material"
+import {Box, Button, ButtonBase, CircularProgress as Spinner, IconButton, Menu, MenuItem, Tooltip} from "@mui/material"
 
 const ICONS = {
   success: "check_circle",
@@ -28,9 +28,6 @@ const CSS = `
 .pa-step-list-summary.failed .MuiButton-startIcon { color: var(--mui-palette-error-main); }
 .pa-step-list-summary.stopped .MuiButton-startIcon { color: var(--mui-palette-text-secondary); }
 .pa-step-list-summary.running .MuiButton-startIcon { color: var(--mui-palette-primary-main); }
-.pa-step-list-summary.running .MuiButton-startIcon .pa-icon,
-.pa-step-icon.running, .pa-step-icon.pending { animation: pa-spin 1.2s linear infinite; }
-@keyframes pa-spin { to { transform: rotate(360deg); } }
 .pa-step-list-note { color: var(--mui-palette-error-main); white-space: nowrap; font-size: 0.875rem; margin-left: 4px; }
 .pa-time { font-variant-numeric: tabular-nums; }
 .pa-step { display: grid; grid-template-columns: 24px 1fr auto; column-gap: 8px; align-items: start;
@@ -85,6 +82,65 @@ const CSS = `
 .pa-placeholder-bars { display: flex; align-items: flex-end; gap: 12px; height: 130px; margin-top: 12px;
   border-bottom: 1px solid var(--mui-palette-divider); }
 .pa-placeholder-bars i { flex: 1; border-radius: 4px 4px 0 0; background: var(--mui-palette-action-hover); }
+.pa-log { width: 100%; box-sizing: border-box; font-size: 0.8125rem; color: var(--mui-palette-text-primary); }
+.pa-log-head.MuiButtonBase-root, .pa-row-head.MuiButtonBase-root, .pa-log-fold.MuiButtonBase-root {
+  display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; box-sizing: border-box;
+  padding: 0 4px; border-radius: 4px; text-align: left; font: inherit; color: inherit; }
+.pa-log-head.MuiButtonBase-root { min-height: 28px; }
+.pa-row-head.MuiButtonBase-root, .pa-log-fold.MuiButtonBase-root { min-height: 24px; }
+.pa-log-fold.MuiButtonBase-root { color: var(--mui-palette-text-secondary); }
+.pa-row-head.static { cursor: default; }
+.pa-log-head:hover, .pa-row-head:not(.static):hover, .pa-log-fold:hover { background: var(--mui-palette-action-hover); }
+.pa-log-head.Mui-focusVisible, .pa-row-head.Mui-focusVisible, .pa-log-fold.Mui-focusVisible {
+  outline: 2px solid var(--mui-palette-primary-main); outline-offset: -2px; }
+.pa-log-status { font-size: 1.125rem; flex: 0 0 auto; }
+.pa-log.success .pa-log-status { color: var(--mui-palette-success-main); }
+.pa-log.failed .pa-log-status { color: var(--mui-palette-error-main); }
+.pa-log.stopped .pa-log-status { color: var(--mui-palette-text-secondary); }
+.pa-log.running .pa-log-status { color: var(--mui-palette-primary-main); }
+.pa-log-status, .pa-row-icon, .pa-log-chevron, .pa-row-chevron { width: 1em; overflow: hidden; }
+.pa-spinner { display: inline-flex; align-items: center; justify-content: center; height: 1em; }
+.pa-log-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--mui-palette-text-secondary); }
+.pa-log-lead { font-weight: 500; color: var(--mui-palette-text-primary); }
+.pa-log.running .pa-log-lead { color: var(--mui-palette-primary-main); }
+.pa-log-note { flex: 0 0 auto; color: var(--mui-palette-error-main); white-space: nowrap; }
+.pa-log-chevron, .pa-row-chevron { flex: 0 0 auto; font-size: 1.125rem; color: var(--mui-palette-text-secondary); }
+.pa-log-chevron { margin-left: auto; }
+.pa-log-rows, .pa-log-pinned { margin-left: 12px; padding-left: 8px; border-left: 1px solid var(--mui-palette-divider); }
+.pa-row-icon { font-size: 1rem; flex: 0 0 auto; }
+.pa-row.success .pa-row-icon { color: var(--mui-palette-success-main); }
+.pa-row.failed .pa-row-icon, .pa-row.denied .pa-row-icon { color: var(--mui-palette-error-main); }
+.pa-row.stopped .pa-row-icon { color: var(--mui-palette-text-secondary); }
+.pa-row.running .pa-row-icon, .pa-row.pending .pa-row-icon { color: var(--mui-palette-primary-main); }
+.pa-row-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pa-row.running .pa-row-label, .pa-row.pending .pa-row-label { color: var(--mui-palette-primary-main); }
+.pa-row.failed .pa-row-label, .pa-row.denied .pa-row-label { color: var(--mui-palette-error-main); }
+.pa-row-detail { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--mui-palette-text-secondary); font-size: 0.75rem; }
+.pa-row-time { margin-left: auto; padding-left: 8px; flex: 0 0 auto; color: var(--mui-palette-text-secondary);
+  font-size: 0.75rem; white-space: nowrap; }
+.pa-row-chevron { width: 18px; }
+.pa-row-error, .pa-row-note { margin: 0 0 2px 26px; font-size: 0.75rem; line-height: 1.35; overflow-wrap: anywhere; }
+.pa-row-error { color: var(--mui-palette-error-main); display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden; white-space: pre-line; }
+.pa-log-pinned .pa-row-error { -webkit-line-clamp: 1; }
+.pa-row-note { color: var(--mui-palette-text-secondary); }
+.pa-row-body { margin: 2px 0 6px 26px; }
+.pa-row-box { position: relative; border-radius: 4px; background: var(--mui-palette-action-hover); padding: 8px 36px 8px 10px; }
+.pa-row-box pre { margin: 0; font-size: 0.75rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pa-row-box pre + pre { margin-top: 8px; }
+.pa-diff-del, .pa-row-box-error { color: var(--mui-palette-error-main); }
+.pa-diff-add { color: var(--mui-palette-success-main); }
+.pa-row-box-note { color: var(--mui-palette-text-secondary); }
+.pa-row-approval { font-size: 0.75rem; margin-top: 4px; color: var(--mui-palette-success-main); }
+.pa-row-approval.denied { color: var(--mui-palette-error-main); }
+.pa-log-foot { display: flex; align-items: center; gap: 4px; min-height: 24px; padding-left: 4px; flex-wrap: wrap; }
+.pa-log-foot .pa-model-label { margin-right: auto; }
+.pa-log-foot .MuiButton-root { padding-top: 0; padding-bottom: 0; font-size: 0.75rem; }
+.pa-log .pa-model-call-list { padding: 2px 0 2px 4px; font-size: 0.75rem; }
+.pa-compact .pa-answer-placeholder { margin-top: 8px; padding: 10px 12px 12px; }
+.pa-compact .pa-placeholder-bars { height: 72px; margin-top: 8px; }
 `
 
 const BARS = [90, 38, 34, 28, 24, 20, 16, 12]
@@ -169,7 +225,7 @@ function Step({step, offset, active}) {
   const aria = step.detail ? `${title}. ${step.detail}` : title
   return (
     <div className={`pa-step ${step.status}`} role="listitem" aria-label={aria}>
-      <Icon name={ICONS[step.status] || ICONS.running} className={`pa-step-icon ${step.status}`}/>
+      <StatusIcon status={step.status} className={`pa-step-icon ${step.status}`}/>
       <div>
         <div className="pa-step-label">{title}</div>
         {step.detail ? <div className="pa-step-detail">{step.detail}</div> : null}
@@ -262,6 +318,239 @@ function Placeholder({text, icon}) {
   )
 }
 
+const FAILED = new Set(["failed", "denied"])
+
+function StatusIcon({status, className, done = ICONS.success}) {
+  if (status === "running" || status === "pending") {
+    return (
+      <span className={`${className} pa-spinner`} aria-hidden="true">
+        <Spinner size="0.75em" thickness={5} color="inherit"/>
+      </span>
+    )
+  }
+  return <Icon name={status === "success" ? done : (ICONS[status] || ICONS.success)} className={className}/>
+}
+
+function formatClock(seconds) {
+  const total = Math.max(0, Math.floor(seconds))
+  const minutes = Math.floor(total / 60)
+  const rest = String(total % 60).padStart(2, "0")
+  return `${minutes}:${rest}`
+}
+
+function Clock({started, offset}) {
+  const now = useServerNow(offset, true)
+  return <span className="pa-time pa-log-clock">{formatClock(now - started)}</span>
+}
+
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`
+}
+
+// The summary reads as a clause after the step count, so a leading capital is
+// lowered unless it starts an acronym or a name such as "SQL".
+function asClause(text) {
+  return /^[A-Z][a-z]/.test(text) ? text[0].toLowerCase() + text.slice(1) : text
+}
+
+function headerParts({status, summary, duration, count}) {
+  const running = status === "running"
+  let lead = ""
+  if (running) {
+    lead = "Working"
+  } else if (duration !== null && duration !== undefined) {
+    lead = `${status === "stopped" ? "Stopped after" : "Worked for"} ${formatDuration(duration)}`
+  }
+  const rest = []
+  if (!running && count) {
+    rest.push(plural(count, "step"))
+  }
+  if (summary) {
+    rest.push(lead || rest.length ? asClause(summary) : summary)
+  }
+  return {lead, rest}
+}
+
+function hasBody(step) {
+  return Boolean(step.details || step.diff || step.code || step.error || step.approval || step.action_label)
+}
+
+function DiffLines({text}) {
+  return (
+    <pre className="pa-row-diff">
+      {text.split("\n").map((line, index) => {
+        const kind = line.startsWith("+") ? "pa-diff-add" : line.startsWith("-") ? "pa-diff-del" : ""
+        return <div key={index} className={kind}>{line || "\u00a0"}</div>
+      })}
+    </pre>
+  )
+}
+
+function RowBody({step, onAction}) {
+  const parts = [step.details, step.diff, step.code, step.error, step.note].filter(Boolean)
+  return (
+    <div className="pa-row-body">
+      {parts.length ? (
+        <div className="pa-row-box">
+          {step.details ? <pre className="pa-row-details">{step.details}</pre> : null}
+          {step.diff ? <DiffLines text={step.diff}/> : null}
+          {step.code ? <pre className="pa-row-code">{step.code}</pre> : null}
+          {step.error || step.note ? (
+            <pre>
+              {step.error ? <div className="pa-row-box-error">{step.error}</div> : null}
+              {step.note ? <div className="pa-row-box-note">{step.note}</div> : null}
+            </pre>
+          ) : null}
+          <CopyButton text={parts.join("\n\n")} label={step.code ? (step.code_label || "Copy") : "Copy details"}/>
+        </div>
+      ) : null}
+      {step.approval ? <div className={`pa-row-approval ${step.status}`}>{step.approval}</div> : null}
+      {step.action_label ? (
+        <Button
+          className="pa-step-link pa-text-button"
+          size="small"
+          variant="text"
+          startIcon={<Icon name={step.action_icon || "code"}/>}
+          onClick={() => onAction(step.id)}
+        >
+          {step.action_label}
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+
+function Row({step, offset, active, onAction}) {
+  const [expanded, setExpanded] = useState(false)
+  const expandable = hasBody(step)
+  const title = step.label || ""
+  const aria = [title, step.detail, FAILED.has(step.status) || step.status === "stopped" ? step.status : ""]
+    .filter(Boolean).join(". ")
+  const content = (
+    <>
+      <StatusIcon status={step.status} className="pa-row-icon"/>
+      <span className="pa-row-label">{title}</span>
+      {step.detail ? <span className="pa-row-detail">{step.detail}</span> : null}
+      <Elapsed item={step} offset={offset} active={active} className="pa-row-time pa-time" always/>
+      <Icon name={expandable ? (expanded ? "expand_less" : "chevron_right") : ""} className="pa-row-chevron"/>
+    </>
+  )
+  return (
+    <div className={`pa-row ${step.status}`} role="listitem">
+      {expandable ? (
+        <ButtonBase
+          className="pa-row-head"
+          aria-expanded={expanded}
+          aria-label={aria}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {content}
+        </ButtonBase>
+      ) : (
+        <div className="pa-row-head MuiButtonBase-root static" aria-label={aria}>{content}</div>
+      )}
+      {expanded ? <RowBody step={step} onAction={onAction}/> : (
+        <>
+          {step.error ? <div className="pa-row-error">{step.error}</div> : null}
+          {step.error && step.note ? <div className="pa-row-note">{step.note}</div> : null}
+        </>
+      )}
+    </div>
+  )
+}
+
+function foldSteps(steps, maxRows, showAll) {
+  const indexed = steps.map((step, index) => ({step, index}))
+  if (showAll || !maxRows || steps.length <= maxRows) {
+    return {rows: indexed, hidden: 0}
+  }
+  const cut = steps.length - maxRows
+  const rows = indexed.filter(({step, index}) => index >= cut || FAILED.has(step.status))
+  return {rows, hidden: steps.length - rows.length}
+}
+
+function WorkLog({
+  model, summary, note, status, open, toggle, started, duration, offset, steps, maxRows,
+  modelLabel, modelCalls, showTrace, traceLabel,
+}) {
+  const [showModels, setShowModels] = useState(false)
+  const [showAll, setShowAll] = useState(false)
+  const running = status === "running"
+  const {lead, rest} = headerParts({status, summary, duration, count: steps.length})
+  const showClock = running && started !== null && started !== undefined
+  const runningText = running && steps.length ? [`step ${steps.length}`] : []
+  const now = Date.now() / 1000 + offset
+  const ariaText = running
+    ? [`${lead}${showClock ? ` ${formatClock(now - started)}` : ""}`, ...runningText].join(" · ")
+    : [lead, ...rest].filter(Boolean).join(" · ")
+  const onAction = (id) => model.send_msg({type: "step_action", step: id})
+  const {rows, hidden} = foldSteps(steps, maxRows, showAll)
+  const pinned = steps.map((step, index) => ({step, index})).filter(({step}) => FAILED.has(step.status))
+  const hasFooter = Boolean(modelLabel || modelCalls.length || showTrace)
+  const tail = running ? runningText : rest
+
+  return (
+    <div className={`pa-log ${status}${open ? " open" : ""}`}>
+      <ButtonBase
+        className="pa-log-head"
+        aria-expanded={open}
+        aria-label={`${ariaText}${note ? `, ${note}` : ""}, ${open ? "collapse" : "expand"}`}
+        onClick={toggle}
+      >
+        <StatusIcon status={status} done="check" className="pa-log-status"/>
+        <span className="pa-log-title">
+          {lead ? <span className="pa-log-lead">{lead}</span> : null}
+          {showClock ? <>{" "}<Clock started={started} offset={offset}/></> : null}
+          {tail.length ? `${lead ? " · " : ""}${tail.join(" · ")}` : null}
+        </span>
+        {note ? <span className="pa-log-note">{note}</span> : null}
+        <Icon name={open ? "expand_less" : "expand_more"} className="pa-log-chevron"/>
+      </ButtonBase>
+      {open ? (
+        <div className="pa-log-rows">
+          {hidden || showAll ? (
+            <ButtonBase className="pa-log-fold" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+              <Icon name={showAll ? "unfold_less" : "unfold_more"} className="pa-row-icon"/>
+              <span>{showAll ? "Hide earlier steps" : plural(hidden, "earlier step")}</span>
+            </ButtonBase>
+          ) : null}
+          <div role="list" aria-label={summary || "Steps"}>
+            {rows.map(({step, index}) => (
+              <Row key={`${index}-${step.id}`} step={step} offset={offset} active={running} onAction={onAction}/>
+            ))}
+          </div>
+          {hasFooter ? (
+            <div className="pa-log-foot pa-step-list-foot">
+              <span className="pa-model-label">{modelLabel}</span>
+              {modelCalls.length ? (
+                <Button className="pa-show-model-calls pa-text-button" size="small" variant="text" onClick={() => setShowModels(!showModels)}>
+                  {showModels ? "Hide model calls" : "Show model calls"}
+                </Button>
+              ) : null}
+              {showTrace ? (
+                <Button className="pa-open-trace pa-text-button" size="small" variant="text" onClick={() => model.send_msg({type: "trace"})}>
+                  {traceLabel || "Open trace"}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {showModels && modelCalls.length ? (
+            <div className="pa-model-call-list">
+              {modelCalls.map((line, index) => <div key={index}>{line}</div>)}
+            </div>
+          ) : null}
+        </div>
+      ) : pinned.length ? (
+        <div className="pa-log-pinned" role="list" aria-label="Failed steps">
+          {pinned.map(({step, index}) => (
+            <Row key={`${index}-${step.id}`} step={step} offset={offset} active={running} onAction={onAction}/>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 export function render({model}) {
   const [summary] = model.useState("summary")
   const [note] = model.useState("note")
@@ -280,6 +569,8 @@ export function render({model}) {
   const [placeholderText] = model.useState("placeholder_text")
   const [placeholderIcon] = model.useState("placeholder_icon")
   const [showSteps] = model.useState("show_steps")
+  const [variant] = model.useState("variant")
+  const [maxRows] = model.useState("max_rows")
 
   const [showModels, setShowModels] = useState(false)
 
@@ -295,10 +586,31 @@ export function render({model}) {
   const linkedSteps = steps.filter((step) => step.action_label)
   const hasFooter = Boolean(modelLabel || modelCalls.length || showTrace)
 
+  const compact = variant !== "summary"
+
   return (
     <>
       <style>{CSS}</style>
-      {showSteps ? (
+      {showSteps && compact ? (
+        <WorkLog
+          model={model}
+          summary={summary}
+          note={note}
+          status={status}
+          open={open}
+          toggle={toggle}
+          started={started}
+          duration={duration}
+          offset={offset}
+          steps={steps}
+          maxRows={maxRows}
+          modelLabel={modelLabel}
+          modelCalls={modelCalls}
+          showTrace={showTrace}
+          traceLabel={traceLabel}
+        />
+      ) : null}
+      {showSteps && !compact ? (
         <div className={`pa-step-list${open ? " open" : ""}`}>
           <div className="pa-step-list-head">
             <Box component="span" className={`pa-step-list-summary ${status}`} sx={{minWidth: 0}}>
@@ -307,7 +619,7 @@ export function render({model}) {
                 size="small"
                 aria-expanded={open}
                 aria-label={`${label}${note ? `, ${note}` : ""}, ${open ? "collapse" : "expand"}`}
-                startIcon={<Icon name={ICONS[status] || ICONS.success}/>}
+                startIcon={<StatusIcon status={status} className="pa-icon"/>}
                 endIcon={<Icon name={open ? "expand_less" : "expand_more"}/>}
                 onClick={toggle}
               >
@@ -373,7 +685,9 @@ export function render({model}) {
           ))}
         </div>
       ) : null}
-      {placeholder ? <Placeholder text={placeholderText} icon={placeholderIcon}/> : null}
+      {placeholder ? (
+        <div className={compact ? "pa-compact" : undefined}><Placeholder text={placeholderText} icon={placeholderIcon}/></div>
+      ) : null}
     </>
   )
 }

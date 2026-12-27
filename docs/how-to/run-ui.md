@@ -2,7 +2,7 @@
 
 `StepList`, `AnswerCard` and `Snackbar` provide data-driven UI building blocks for agent runs that work with or without `AgentChat`:
 
-- `StepList` folds one run's steps into a single summary sentence that opens to a row per step, optional model-call lines, a trace link and status notices below.
+- `StepList` shows one run's steps as a compact work log: a one-line header with the run's time, step count and summary that opens to one row per step, with details per row, model-call lines, a trace link and status notices below.
 - `AnswerCard` wraps a chart, KPI or Panel viewable in a card with header metadata, lazy Data and SQL tabs, clipboard copy, CSV download and footer actions reported to Python.
 - `Snackbar` displays a short confirmation bar at the foot of the viewport with optional action buttons and auto-hide.
 
@@ -10,7 +10,7 @@ All three use Material UI's theme tokens so they follow light and dark mode auto
 
 ## Show a run's steps with `StepList`
 
-Feed `StepList` with `StepItem` and `Notice` dataclasses (or matching dicts). Expanding the list, revealing model calls or notice details, copying snippets and ticking elapsed timers while a step runs all happen in the browser without server round-trips:
+Feed `StepList` with `StepItem` and `Notice` dataclasses (or matching dicts). Expanding the list or a row, revealing model calls or notice details, copying snippets and ticking elapsed timers while a step runs all happen in the browser without server round-trips:
 
 ```python
 import time
@@ -19,12 +19,23 @@ import panel as pn
 from panel_agents import Notice, NoticeAction, StepItem, StepList
 
 steps = StepList(
-    summary="Queried sales · drew a chart",
+    summary="Queried sales, drew a chart",
+    note="1 refused, retried",
     status="success",
     duration=1.8,
     steps=[
         StepItem(
             id="s1",
+            label="Couldn't draw the chart",
+            status="failed",
+            detail="as revenue_map",
+            duration=0.01,
+            details='add_chart\nkind: "map"',
+            error="Refused: the sales table has no coordinates.",
+            note="Retried in a later step, which succeeded.",
+        ),
+        StepItem(
+            id="s2",
             label="Ran a query",
             detail="sales: 12 rows",
             duration=0.45,
@@ -32,10 +43,12 @@ steps = StepList(
             action_label="SQL on card",
         ),
         StepItem(
-            id="s2",
-            label="Drew a bar chart",
-            detail="Revenue by region",
+            id="s3",
+            label="Changed the chart",
+            detail="kind map → bar",
             duration=0.25,
+            details="set_config revenue_chart",
+            diff="- kind: map\n+ kind: bar",
         ),
     ],
     model_label="gpt-5 · 2 model calls",
@@ -60,7 +73,9 @@ steps.on_action(lambda kind, msg: print("Action:", kind, msg))
 pn.ui.Page(title="Run steps", main=[steps]).servable()
 ```
 
-While a run is active, set `status="running"` and pass the server start timestamp in `started=time.time()` (on `StepList` and on any running `StepItem`). Set `placeholder=True` to show an animated answer placeholder below the steps while the output is being built, or `show_steps=False` to render standalone notices without a step header.
+The header reads "Worked for 1.8 s · 3 steps · queried sales, drew a chart", with `note` beside it in the error colour. Collapsed, failed and denied steps stay pinned under the header with their reason and `note`. Opened, each step is one 24 px row with its icon, `label`, muted `detail` and duration; a click or Enter on a row reveals its `details` (such as tool arguments), `diff` (lines starting with `-` or `+` are coloured), `code`, full `error`, `approval` and its link button. Only the latest `max_rows` steps (6 by default) are listed; earlier ones fold into an "N earlier steps" row, except failed ones. `variant="summary"` keeps the earlier look: the summary sentence with a taller row per step and the step links under the list.
+
+While a run is active, set `status="running"` and pass the server start timestamp in `started=time.time()` (on `StepList` and on any running `StepItem`); the header then reads "Working 0:04 · step 5" in place of the summary and counts up in the browser. Set `placeholder=True` to show an animated answer placeholder below the steps while the output is being built, or `show_steps=False` to render standalone notices without a step header.
 
 ### Fold `AgentChat` steps into a `StepList`
 
@@ -76,7 +91,7 @@ STATUS = {"awaiting_approval": "pending", "awaiting_answer": "pending", "not_run
 
 class StepListGroup:
     def __init__(self, chat, user):
-        self.steps = StepList()
+        self.steps = StepList(open=True)
         self.message = chat.step_message(self.steps, user)
         self.calls, self.expanded = [], False
 
@@ -89,17 +104,14 @@ class StepListGroup:
                 label=call.tool_name,
                 status=STATUS.get(call.status, call.status),
                 error=call.error or "",
+                details=call.args_text,
                 duration=call.duration,
                 started=call.started_at,
             )
             for call in tools
         ]
         running = any(item.status in ("running", "pending") for item in items)
-        self.steps.param.update(
-            steps=items,
-            summary=f"{len(items)} step{'s' if len(items) != 1 else ''}",
-            status="running" if running else "success",
-        )
+        self.steps.param.update(steps=items, status="running" if running else "success", open=running)
 
     def release(self):
         pass
