@@ -42,7 +42,8 @@ class StepItem:
         One of ``"running"``, ``"pending"``, ``"success"``, ``"failed"``,
         ``"denied"`` or ``"stopped"``.
     detail
-        Optional secondary line under the label.
+        Optional secondary text: trailing the label on the row with
+        ``variant="log"``, a line under it with ``variant="summary"``.
     error
         Optional error text shown in the theme's error colour.
     approval
@@ -57,8 +58,10 @@ class StepItem:
     code_label
         Accessible label and tooltip for the snippet's copy button.
     action_label
-        Optional link button shown below the step list (e.g. ``"View SQL"``)
-        that fires a ``"step_action"`` event with this step's ``id``.
+        Optional link button (e.g. ``"View SQL"``) that fires a
+        ``"step_action"`` event with this step's ``id``. It shows inside the
+        opened row with ``variant="log"`` and below the step list with
+        ``variant="summary"``.
     action_icon
         Material icon name for the step's link button.
     details
@@ -68,7 +71,7 @@ class StepItem:
         Optional change shown when the row is opened, one line per entry;
         lines starting with ``-`` or ``+`` are coloured as removals and additions.
     note
-        Optional follow-up line shown under a failed step's reason, e.g.
+        Optional follow-up line shown under the step's reason, e.g.
         ``"Retried in a later step, which succeeded."``.
     """
 
@@ -292,9 +295,9 @@ class StepList(CompiledComponent):
 
     With ``variant="log"`` the header reads "Working 0:04 · step 5" while
     running, in place of the summary, and "Worked for 4.9 s · 7 steps ·
-    <summary>" when done. Opened,
-    each step is one row that expands in place to its details, error, code or
-    diff; collapsed, failed and denied steps stay pinned under the header.
+    <summary>" when done. Opened, each step is one row that expands in place
+    to its details, error, code or diff; collapsed, failed and denied steps
+    stay pinned under the header with their reason.
     ``variant="summary"`` keeps the summary sentence with taller step rows.
     """
 
