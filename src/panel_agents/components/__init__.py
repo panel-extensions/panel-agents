@@ -8,6 +8,7 @@ from .drawer import AgentDrawer
 from .guardrail import GuardrailLog
 from .model_call import ModelCallCard
 from .model_picker import ModelChoice, ModelPicker
+from .notice_stack import NoticeStack
 from .question import QuestionCard, question_factory
 from .renderers import register_renderer, render
 from .snackbar import Snackbar
@@ -34,6 +35,7 @@ __all__ = [
     "ModelPicker",
     "Notice",
     "NoticeAction",
+    "NoticeStack",
     "QuestionCard",
     "RunTrace",
     "SchemaForm",

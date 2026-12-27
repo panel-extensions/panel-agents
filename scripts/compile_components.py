@@ -34,6 +34,7 @@ ESBUILD_VERSION = "0.28.1"
 COMPONENTS = {
     "AnswerCard": "components/answer_card.jsx",
     "StepList": "components/step_list.jsx",
+    "NoticeStack": "components/notice_stack.jsx",
 }
 
 

@@ -1,12 +1,13 @@
 # Show steps and answer cards
 
-`StepList`, `AnswerCard` and `Snackbar` provide data-driven UI building blocks for agent runs that work with or without `AgentChat`:
+`StepList`, `AnswerCard`, `NoticeStack` and `Snackbar` provide data-driven UI building blocks for agent runs that work with or without `AgentChat`:
 
 - `StepList` folds one run's steps into a single summary sentence that opens to a row per step, optional model-call lines, a trace link and status notices below.
 - `AnswerCard` wraps a chart, KPI or Panel viewable in a card with header metadata, lazy Data and SQL tabs, clipboard copy, CSV download and footer actions reported to Python.
+- `NoticeStack` keeps notices about the chat (a model limit, a sign-in, an approval waiting, the queued question) in one stack docked on top of the chat's input.
 - `Snackbar` displays a short confirmation bar at the foot of the viewport with optional action buttons and auto-hide.
 
-All three use Material UI's theme tokens so they follow light and dark mode automatically.
+All four use Material UI's theme tokens so they follow light and dark mode automatically.
 
 ## Show a run's steps with `StepList`
 
@@ -161,3 +162,49 @@ pn.ui.Page(title="Answer card", main=[card, snackbar]).servable()
 ### Confirmations with `Snackbar`
 
 `Snackbar` renders a fixed confirmation bar at the bottom of the viewport (`bottom=96` by default) and auto-hides after `duration` milliseconds (default `8000`; pass `0` or `None` to keep it open until dismissed). Message text is always escaped and rendered as plain text.
+
+## Keep notices above the input with `NoticeStack`
+
+Every `AgentChat` has a `NoticeStack` docked on top of its input, `chat.notices` (also `drawer.notices` on an `AgentDrawer`). Show a `Notice` under an id and a group, and clear it when the state it describes ends:
+
+```python
+import panel as pn
+
+from panel_agents import AgentDrawer, Notice, NoticeAction
+
+pn.extension()
+
+drawer = AgentDrawer(chat_params={"queue_while_running": True})
+
+drawer.notices.show(
+    "limit",
+    Notice(
+        title="GPT-6 Luna reached this month's limit",
+        text="Answers use GPT-6 Mini until the 1st",
+        severity="warning",
+        actions=(NoticeAction(label="Change model", variant="text"),),
+    ),
+)
+drawer.notices.show(
+    "approval",
+    Notice(title="Ask is waiting for your approval", icon="verified_user", actions=(NoticeAction(label="Review"),)),
+    group="needs_you",
+    on_action=lambda payload: drawer.param.update(open=True, tab="approvals"),
+)
+
+# Later, once the limit resets:
+drawer.notices.clear("limit")
+```
+
+The stack follows a few fixed rules, so notices from different parts of an app look and behave alike:
+
+- Every row has the same slots: an icon (the severity's unless the notice names one), a one-line title, a muted one-line description, up to two action buttons with the rest in a menu, and a dismiss button. Below 480 px the actions wrap under the title, and below 400 px the description gives way; both truncate with the full text in a tooltip.
+- Groups keep a fixed order, `"environment"` (what the chat runs on) and then `"needs_you"`, set with `groups`. Within a group rows keep their arrival order, and showing a notice again under the same id updates it in place, so rows never trade places.
+- At most `max_visible` rows (two) show. The rest wait behind an "N more" row with a dot per hidden notice in its severity's colour; Show opens them in place.
+- Dismissing a row hides it until it is shown again with different content. Pass `dismissible=False` for a notice that explains why sending is held, and clear it when that ends.
+
+`on_action(payload)` and `on_dismiss(payload)` on `show` run for that notice; `notices.on_action(callback)` sees every click and dismissal.
+
+With `queue_while_running=True` a question sent while an answer runs waits as a "Next: …" row, whose × cancels it, and is sent when the run ends.
+
+An `AgentDrawer` floats the same notices at the bottom centre of the page while it is closed. For a page with no chat on screen, place a stack yourself with `NoticeStack(placement="detached")`, or one that follows another with `NoticeStack(source=chat.notices, placement="detached")`.

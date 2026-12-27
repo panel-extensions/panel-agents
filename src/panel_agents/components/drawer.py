@@ -16,6 +16,7 @@ from ._toggle import DrawerResizeHandle, DrawerResizeNotifier, DrawerToggle
 from .approval import ApprovalQueue
 from .artifacts import ArtifactPane
 from .chat import AgentChat
+from .notice_stack import NoticeStack
 from .span import SpanView
 
 _TABS = ("chat", "artifacts", "approvals")
@@ -272,6 +273,9 @@ class AgentDrawer(Viewer):
         self._toggle = DrawerToggle(label=self.title, expanded=self.open, margin=0, align="center")
         self._toggle.param.watch(self._on_toggle, "expanded")
 
+        # The chat's notices float at the foot of the page while the drawer, and so its input, is closed.
+        self._detached_notices = NoticeStack(source=self._chat.notices, placement="detached")
+        self._detached_notices._set_shown(not self.open)
         self._layout = pmui.Row(sizing_mode="stretch_both", margin=0)
         self._resize = DrawerResizeNotifier(open=self.open, width=0, height=0, margin=0)
         self._resize.param.watch(lambda e: self._sync_variant(), "window_width")
@@ -289,6 +293,14 @@ class AgentDrawer(Viewer):
     @property
     def chat(self) -> AgentChat:
         return self._chat
+
+    @property
+    def notices(self) -> NoticeStack:
+        """
+        The chat's notices, docked on top of its input while the drawer is
+        open and floating at the foot of the page while it is closed.
+        """
+        return self._chat.notices
 
     @property
     def artifacts(self) -> ArtifactPane:
@@ -411,6 +423,7 @@ class AgentDrawer(Viewer):
         self._handle.size = self.width
         self._toggle.expanded = self.open
         self._resize.open = self.open
+        self._detached_notices._set_shown(not self.open)
 
     def _on_drawer_open(self, event):
         if self.open and not event.new:
@@ -451,10 +464,10 @@ class AgentDrawer(Viewer):
     def _sync_layout(self):
         self._sync_variant()
         if self.main is None:
-            self._layout.objects = [self._drawer, self._resize]
+            self._layout.objects = [self._drawer, self._resize, self._detached_notices]
         else:
             main = pmui.Column(self.main, sizing_mode="stretch_both", margin=0, styles={"min-width": "0"})
-            self._layout.objects = [main, self._drawer, self._resize]
+            self._layout.objects = [main, self._drawer, self._resize, self._detached_notices]
 
     @param.depends("can_approve", "can_answer", "on_apply", watch=True)
     def _propagate(self):
