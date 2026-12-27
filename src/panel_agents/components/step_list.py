@@ -42,7 +42,8 @@ class StepItem:
         One of ``"running"``, ``"pending"``, ``"success"``, ``"failed"``,
         ``"denied"`` or ``"stopped"``.
     detail
-        Optional secondary line under the label.
+        Optional secondary text: trailing the label on the row with
+        ``variant="log"``, a line under it with ``variant="summary"``.
     error
         Optional error text shown in the theme's error colour.
     approval
@@ -57,10 +58,21 @@ class StepItem:
     code_label
         Accessible label and tooltip for the snippet's copy button.
     action_label
-        Optional link button shown below the step list (e.g. ``"View SQL"``)
-        that fires a ``"step_action"`` event with this step's ``id``.
+        Optional link button (e.g. ``"View SQL"``) that fires a
+        ``"step_action"`` event with this step's ``id``. It shows inside the
+        opened row with ``variant="log"`` and below the step list with
+        ``variant="summary"``.
     action_icon
         Material icon name for the step's link button.
+    details
+        Optional preformatted text revealed when the step's row is opened,
+        e.g. the tool name and its arguments.
+    diff
+        Optional change shown when the row is opened, one line per entry;
+        lines starting with ``-`` or ``+`` are coloured as removals and additions.
+    note
+        Optional follow-up line shown under the step's reason, e.g.
+        ``"Retried in a later step, which succeeded."``.
     """
 
     id: str
@@ -75,6 +87,9 @@ class StepItem:
     code_label: str = "Copy"
     action_label: str = ""
     action_icon: str = "code"
+    details: str = ""
+    diff: str = ""
+    note: str = ""
 
     def __post_init__(self):
         if self.status not in STEP_STATUSES:
@@ -101,6 +116,9 @@ class StepItem:
             code_label=str(spec.get("code_label") or "Copy"),
             action_label=str(spec.get("action_label") or ""),
             action_icon=str(spec.get("action_icon") or "code"),
+            details=str(spec.get("details") or ""),
+            diff=str(spec.get("diff") or ""),
+            note=str(spec.get("note") or ""),
         )
 
     def to_dict(self) -> dict[str, t.Any]:
@@ -128,6 +146,9 @@ class StepItem:
             data["action_label"] = self.action_label
             if self.action_icon != "code":
                 data["action_icon"] = self.action_icon
+        for key in ("details", "diff", "note"):
+            if value := getattr(self, key):
+                data[key] = value
         return data
 
 
@@ -265,12 +286,19 @@ class Notice:
 
 
 class StepList(CompiledComponent):
-    """One run's steps as a collapsible summary sentence, followed by its notices.
+    """One run's steps as a compact work log, followed by its notices.
 
     Each entry in ``steps`` is a :class:`StepItem` or matching dict, and each
     entry in ``notices`` is a :class:`Notice` or matching dict. While
     ``status="running"`` and ``started`` is set, elapsed times tick live in
     the browser without server round-trips.
+
+    With ``variant="log"`` the header reads "Working 0:04 · step 5" while
+    running, in place of the summary, and "Worked for 4.9 s · 7 steps ·
+    <summary>" when done. Opened, each step is one row that expands in place
+    to its details, error, code or diff; collapsed, failed and denied steps
+    stay pinned under the header with their reason.
+    ``variant="summary"`` keeps the summary sentence with taller step rows.
     """
 
     summary = param.String(default="", doc="Summary sentence shown in the header, without the duration.")
@@ -330,6 +358,24 @@ class StepList(CompiledComponent):
     )
 
     show_steps = param.Boolean(default=True, doc="Whether to render the step block, or only notices.")
+
+    variant = param.Selector(
+        default="log",
+        objects=["log", "summary"],
+        doc="""
+        ``"log"`` renders one compact row per step under a header with the run's
+        time and step count. ``"summary"`` renders the summary sentence with a
+        taller row per step and the step links below the list.""",
+    )
+
+    max_rows = param.Integer(
+        default=6,
+        bounds=(0, None),
+        doc="""
+        In the log variant, how many of the latest steps an opened list shows;
+        earlier steps fold into an "N earlier steps" row, except failed and
+        denied ones. 0 shows every step.""",
+    )
 
     _bundle = DIST_PATH / "StepList.bundle.js"
 
