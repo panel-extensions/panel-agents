@@ -27,4 +27,5 @@ These run on synthetic events, so they need no API key:
 
 - [`examples/approval_demo.py`](https://github.com/panel-extensions/panel-agents/blob/main/examples/approval_demo.py): approval cards for structured tool arguments, with an audit trail.
 - [`examples/artifacts_demo.py`](https://github.com/panel-extensions/panel-agents/blob/main/examples/artifacts_demo.py): versioned artifacts with diffs, and a document artifact whose versions can be applied to the app.
+- [`examples/notice_stack_demo.py`](https://github.com/panel-extensions/panel-agents/blob/main/examples/notice_stack_demo.py): notices docked on top of the chat's input in an `AgentDrawer`, a queued "Next: …" question, and the same notices floating at the foot of the page while the drawer is closed.
 - [`examples/chat_replay.py`](https://github.com/panel-extensions/panel-agents/blob/main/examples/chat_replay.py): a fake SQL analyst run in `AgentChat`, with thinking, a failing and a corrected query, a published artifact and a streamed answer, replayed with delays.

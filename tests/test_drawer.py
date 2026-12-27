@@ -35,13 +35,14 @@ def shown(drawer):
 def test_drawer_beside_main_content():
     main = pmui.Typography("app")
     drawer = AgentDrawer(Runner(), main=main, width=380)
-    wrapper, drawer_view, resize = drawer.__panel__().objects
+    wrapper, drawer_view, resize, notices = drawer.__panel__().objects
     assert wrapper.objects == [main] and drawer_view is drawer._drawer and resize is drawer._resize
+    assert notices is drawer._detached_notices
     assert (drawer._drawer.anchor, drawer._drawer.size, drawer._drawer.inline) == ("right", 380, True)
     assert shown(drawer) == "chat" and not drawer._back.visible
     assert drawer._heading.object == "Assistant"
     drawer.main = None
-    assert drawer.__panel__().objects == [drawer._drawer, drawer._resize]
+    assert drawer.__panel__().objects == [drawer._drawer, drawer._resize, drawer._detached_notices]
     drawer.variant = "temporary"
     assert drawer._drawer.variant == "temporary" and not drawer._drawer.inline
 

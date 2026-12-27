@@ -30,13 +30,17 @@ from .capability import CONTEXT_CSS, context_gauge_html, notes_summary
 from .guardrail import guardrail_severity, guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
+from .notice_stack import NoticeStack
 from .question import QuestionCard
 from .question import question_factory as default_question_factory
+from .step_list import Notice
 from .tool_call import ToolCallCard, _format_duration
 
 _Step = ToolCallState | ModelCallState
 
 _STEP_TYPES = (ToolCallState, ModelCallState)
+
+_QUEUED_ID = "agent-chat-queued"
 
 _THINKING_CSS = """
 :host { width: 100%; }
@@ -52,7 +56,21 @@ textarea ~ div { align-items: flex-end !important; }
 div:has(> textarea) { min-width: 0; }
 .child-wrapper:has(> .agent-chat-mention) { flex: 0 1 auto; min-width: 0; }
 div:has(> textarea ~ div) ~ .MuiInputAdornment-positionEnd { align-self: flex-end; margin-bottom: -6px; }
+:host(.agent-chat-noticed) .MuiInputBase-root, :host(.agent-chat-noticed) .MuiOutlinedInput-notchedOutline {
+  border-top-left-radius: 0; border-top-right-radius: 0;
+}
 """
+
+
+def _margins(margin) -> tuple[int, int, int, int]:
+    """A Panel margin as (top, right, bottom, left)."""
+    if margin is None:
+        return (0, 0, 0, 0)
+    if isinstance(margin, int):
+        return (margin,) * 4
+    if len(margin) == 2:
+        return (margin[0], margin[1], margin[0], margin[1])
+    return tuple(margin)
 
 
 _TOKEN = re.compile(r"[\w./:-]+")
@@ -280,6 +298,12 @@ class AgentChat(Viewer):
         Entries below the models in the model menu, e.g. a link to where
         models are set up, see ``ModelPicker.actions``.""")
 
+    queue_while_running = param.Boolean(default=False, doc="""
+        Whether a message sent while a run is going waits as the next
+        question rather than being refused. It shows as a "Next: …" row in
+        the ``notices`` stack, whose × cancels it, and is sent once the run
+        ends. A later message replaces it.""")
+
     mentions = param.List(default=[], item_type=Mention, doc="""
         What the next message is about, e.g. an item a person handed over
         from elsewhere in the app, shown as chips in the input that they
@@ -319,7 +343,11 @@ class AgentChat(Viewer):
                 input_params={"placeholder": self.placeholder, "enable_upload": False}, **feed_params,
             )
         self._model_picker: ModelPicker | None = None
+        self._notices = NoticeStack()
+        self._queued: str | None = None
+        self._notices.param.watch(self._drop_cleared_queued, "items")
         if not self.readonly:
+            self._dock_notices()
             self._feed._widget.on_action("stop", self._on_stop)
             self._model_picker = ModelPicker(
                 models=self.models, value=self.model_id, runner=self.runner, remember=self.remember_model,
@@ -338,6 +366,7 @@ class AgentChat(Viewer):
             self._sync_footer()
             self.param.watch(self._sync_model_picker, ["models", "model_id", "remember_model", "model_actions"])
             self.param.watch(lambda e: self._sync_footer(), "mentions")
+            self.param.watch(self._update_running, "queue_while_running")
         # Timeline items in order; only the ones shown get a view and a message.
         self._rendered: list[Any] = []
         self._index: dict[int, int] = {}
@@ -380,6 +409,61 @@ class AgentChat(Viewer):
     @property
     def feed(self) -> pmui.ChatFeed:
         return self._feed
+
+    @property
+    def notices(self) -> NoticeStack:
+        """
+        The notices docked on top of the input, shown and cleared with
+        ``notices.show(id, notice, group=...)`` and ``notices.clear(id)``,
+        see ``NoticeStack``. A readonly chat has no input, so it shows
+        none of them.
+        """
+        return self._notices
+
+    @property
+    def queued(self) -> str | None:
+        """The message waiting to be sent once the current run ends, see ``queue_while_running``."""
+        return self._queued
+
+    def cancel_queued(self):
+        """Drop the message waiting to be sent, if any."""
+        self._set_queued(None)
+
+    def _dock_notices(self):
+        # Around the input's row rather than inside it: the feed's active_widget is that row's first object.
+        row = self._feed._input_layout
+        # Exactly as wide as the input and down to its top border, which then closes the stack's last row.
+        top, right, _, left = _margins(self._feed._widget.margin)
+        self._notices.margin = (0, right, 0, left)
+        self._notices.styles = {"z-index": "1", "margin-bottom": f"{-top}px"}
+        self._notices.param.watch(self._sync_notice_join, "items")
+        # The column centres the input now; an auto inline margin would shrink the row to its content.
+        row.styles = {**row.styles, "margin-inline": "0", "position": "relative", "z-index": "2"}
+        self._feed._input_container.objects = [
+            pmui.Column(
+                self._notices, row, sizing_mode="stretch_width", margin=0, max_width=row.max_width,
+                styles={"margin-inline": "auto"}, css_classes=["agent-chat-composer"],
+            )
+        ]
+
+    def _sync_notice_join(self, *_):
+        widget = self._feed._widget
+        classes = [c for c in widget.css_classes if c != "agent-chat-noticed"]
+        widget.css_classes = [*classes, "agent-chat-noticed"] if self._notices.items else classes
+
+    def _drop_cleared_queued(self, *_):
+        if self._queued is not None and _QUEUED_ID not in self._notices:
+            self._queued = None
+
+    def _set_queued(self, text: str | None):
+        self._queued = text
+        if text is None:
+            self._notices.clear(_QUEUED_ID)
+            return
+        self._notices.show(
+            _QUEUED_ID, Notice(title=f"Next: {text}", icon="schedule"), group="needs_you",
+            on_dismiss=lambda payload: self._set_queued(None),
+        )
 
     @property
     def cells(self) -> dict[str, ArtifactCell]:
@@ -444,11 +528,19 @@ class AgentChat(Viewer):
     async def submit(self, text: str):
         """Submit text as the user would through the input, after the ``mentions``, which it clears."""
         text = text.strip()
-        if not text or self.state.running:
+        if not text:
+            return
+        if self.state.running and not (self.queue_while_running and not self.readonly):
             return
         if self.mentions and not self.readonly:
             text = " ".join([*dict.fromkeys(mention.written for mention in self.mentions), text])
             self.mentions = []
+        if self.state.running:
+            self._set_queued(text)
+            return
+        await self._dispatch(text)
+
+    async def _dispatch(self, text: str):
         if self.runner is not None:
             result = self.runner.run(text)
         elif self.callback is not None:
@@ -473,6 +565,7 @@ class AgentChat(Viewer):
         pn.state.execute(run)
 
     def _on_stop(self, *_):
+        self.cancel_queued()
         cancel = getattr(self.runner, "cancel", None)
         if callable(cancel):
             cancel()
@@ -482,7 +575,15 @@ class AgentChat(Viewer):
             return
         # Only sending waits for the run: a disabled input would lose its focus
         # and its text, and the user could not type the next message meanwhile.
-        self._feed._widget.disabled_enter = self.state.running
+        self._feed._widget.disabled_enter = self.state.running and not self.queue_while_running
+        if not self.state.running and self._queued is not None and _QUEUED_ID in self._notices:
+            text = self._queued
+            self._set_queued(None)
+
+            async def run():
+                await self._dispatch(text)
+
+            pn.state.execute(run)
 
     def _update_items(self, *_):
         items = self.state.items

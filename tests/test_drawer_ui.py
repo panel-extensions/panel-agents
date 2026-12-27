@@ -14,7 +14,7 @@ pytestmark = pytest.mark.ui
 
 @pytest.mark.parametrize("resizable", [True, False])
 def test_closed_drawer_takes_no_space(page, resizable):
-    main = pmui.Paper(pmui.Typography("main"), sizing_mode="stretch_both")
+    main = pmui.Paper(pmui.Typography("main"), sizing_mode="stretch_both", margin=0)
     drawer = AgentDrawer(state=RunState(), main=main, resizable=resizable)
     page.set_viewport_size({"width": 1000, "height": 600})
     serve_component(page, pmui.Column(drawer, height=500, sizing_mode="stretch_width"))
