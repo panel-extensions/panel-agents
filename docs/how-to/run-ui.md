@@ -217,6 +217,26 @@ The stack follows a few fixed rules, so notices from different parts of an app l
 
 `on_action(payload)` and `on_dismiss(payload)` on `show` run for that notice; `notices.on_action(callback)` sees every click and dismissal.
 
-With `queue_while_running=True` a question sent while an answer runs waits as a "Next: …" row, whose × cancels it, and is sent when the run ends.
+With `queue_while_running=True` questions sent while an answer runs wait in order as "Next: …" rows. Edit puts one back in the input, where sending changes it in place, and × removes it; they are sent one run at a time once the answer ends.
+
+## Approvals and questions in the composer
+
+What a run waits on, a held tool call or a clarifying question, is decided in a `PendingDock` on top of the chat's input, so it cannot scroll out of view. The dock shows the oldest item with a "1 of N" stepper when several wait; an approval shows what the call does and its arguments (editable) above Deny and Approve, and the input's text becomes the reason sent with the decision. The tool call keeps one line in the timeline: what it waits for while pending, and once settled the outcome, who decided and when. A call the run closed when it stopped reads "Not decided".
+
+```python
+from panel_agents import AgentChat, ApprovalPolicy, ApprovalRule
+from panel_agents.adapters.pydantic_ai import AgentRunner
+
+policy = ApprovalPolicy([
+    "delete_*",
+    ApprovalRule("post_message", allow_for_chat=True),
+])
+runner = AgentRunner(agent, approval_policy=policy)
+chat = AgentChat(runner=runner, tool_labels={"post_message": "Post to Slack"})
+```
+
+`allow_for_chat=True` adds "Allow for this chat" to the dock's ⋯ menu; once chosen, later calls of that tool in the chat run without asking. Leave it off for tools that save, delete, share or publish. The decision is recorded on the `ApprovalResolved` event, so a replayed chat knows it too (`RunState.allowed_tools`).
+
+Only the person who asked for a run decides what it waits on; others see it read-only with "Waiting for …". `AgentRunner` records who asked from `pn.state.user`. Pass `requester_only=False` where someone else decides, e.g. a rule whose `approvers` are admins, and `dock_pending=False` to keep the cards inside the tool calls instead.
 
 An `AgentDrawer` floats the same notices at the bottom centre of the page while it is closed. For a page with no chat on screen, place a stack yourself with `NoticeStack(placement="detached")`, or one that follows another with `NoticeStack(source=chat.notices, placement="detached")`.

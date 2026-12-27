@@ -199,11 +199,11 @@ def test_queued_question_shows_as_next_row_and_cancels(page):
     textarea.press("Enter")
     row = page.locator(".pa-ns-row")
     expect(row).to_contain_text("Next: plot it by region")
-    wait_until(lambda: chat.queued == "plot it by region", page)
+    wait_until(lambda: chat.queued == ["plot it by region"], page)
 
     page.get_by_role("button", name="Dismiss: Next: plot it by region").click()
     expect(row).to_have_count(0)
-    wait_until(lambda: chat.queued is None, page)
+    wait_until(lambda: chat.queued == [], page)
 
 
 def test_closed_drawer_floats_the_chat_notices(page):

@@ -108,6 +108,13 @@ class ApprovalRequest(param.Parameterized):
         Wording of the decision actions, e.g. {"approve": "Approve", "deny": "Remove"},
         overriding the approval components' own labels.""")
 
+    allow_for_chat = param.Boolean(default=False, doc="""
+        Whether the call may be approved for the rest of the chat, see
+        ``ApprovalRule.allow_for_chat``.""")
+
+    for_chat = param.Boolean(default=False, doc="""
+        Whether the approval also covers later calls of the tool in this chat.""")
+
     @property
     def edited(self) -> bool:
         return self.final_args is not None and self.final_args != self.args
@@ -322,6 +329,8 @@ class RunInfo(param.Parameterized):
     agent_name = param.String(default=None, allow_None=True)
 
     input = param.Parameter(default=None)
+
+    user = param.String(default=None, allow_None=True, doc="Who asked for the run, when the app knows.")
 
     result = param.Parameter(default=None)
 
@@ -601,6 +610,11 @@ class RunState(param.Parameterized):
 
     pending_questions = param.List(default=[], item_type=QuestionRequest)
 
+    allowed_tools = param.List(default=[], item_type=str, doc="""
+        Tools approved for the rest of the chat, whose later calls need no
+        approval where their rule has ``allow_for_chat``. Derived from the
+        ``ApprovalResolved`` events with ``for_chat``.""")
+
     agent_state = param.Dict(default={}, doc="Shared state synchronized with the agent.")
 
     artifacts = param.ClassSelector(class_=ArtifactStore)
@@ -678,7 +692,7 @@ class RunState(param.Parameterized):
         self.artifacts = ArtifactStore()
         self.param.update(
             items=[], messages={}, tool_calls={}, model_calls={}, runs={}, approvals={},
-            pending_approvals=[], questions={}, pending_questions=[], agent_state={}, running=False,
+            pending_approvals=[], questions={}, pending_questions=[], allowed_tools=[], agent_state={}, running=False,
         )
 
     def apply_many(self, events: Iterable[ev.Event], notify: bool = True):
@@ -743,26 +757,39 @@ class RunState(param.Parameterized):
         args: dict[str, Any] | None = None,
         reason: str | None = None,
         user: str | None = None,
+        for_chat: bool = False,
     ):
         """
         Approve or deny a pending tool call, optionally with edited ``args``.
+        ``for_chat`` approves later calls of the tool in this chat as well,
+        which only a request with ``allow_for_chat`` permits.
 
-        Raises ``ValueError`` if the request was already decided or the
-        edited arguments are not valid for the tool, and ``PermissionError``
-        if the runner's approval policy does not allow ``user`` to make
-        this decision.
+        Raises ``ValueError`` if the request was already decided, the
+        edited arguments are not valid for the tool or ``for_chat`` is not
+        permitted, and ``PermissionError`` if the runner's approval policy
+        does not allow ``user`` to make this decision.
         """
         with self._decision_lock:
             request = self.approvals[tool_call_id]
             if request.status != "pending":
                 raise ValueError(f"The approval for {tool_call_id!r} was already {request.status}.")
+            if for_chat and not (approved and request.allow_for_chat):
+                raise ValueError(f"{request.tool_name} cannot be approved for the rest of the chat.")
             check = self._decision_check
             if check is not None and (refusal := check(request, user, args if approved else None, approved)):
                 raise (ValueError if refusal.startswith("Invalid") else PermissionError)(refusal)
             self.apply(ev.ApprovalResolved(
                 tool_call_id=tool_call_id, approved=approved, args=args,
-                reason=reason, user=user, run_id=request.run_id,
+                reason=reason, user=user, run_id=request.run_id, for_chat=for_chat,
             ))
+
+    def requester(self, run_id: str | None) -> str | None:
+        """Who asked for the top-level run that ``run_id`` belongs to, when the app recorded it."""
+        run, seen = self.runs.get(run_id) if run_id is not None else None, set()
+        while run is not None and run.parent_run_id in self.runs and run.run_id not in seen:
+            seen.add(run.run_id)
+            run = self.runs[run.parent_run_id]
+        return run.user if run is not None else None
 
     def answer_question(self, tool_call_id: str, answers: list[dict[str, Any]], user: str | None = None):
         """
@@ -1095,7 +1122,7 @@ class RunState(param.Parameterized):
     def _on_run_started(self, event: ev.RunStarted):
         run = RunInfo(
             run_id=event.run_id, parent_run_id=event.parent_run_id, thread_id=event.thread_id,
-            agent_name=event.agent_name, input=event.input, started_at=event.timestamp,
+            agent_name=event.agent_name, input=event.input, user=event.user, started_at=event.timestamp,
         )
         self.runs = {**self.runs, event.run_id: run}
         self._response_marks[event.run_id] = self.items[-1] if self.items else None
@@ -1217,6 +1244,7 @@ class RunState(param.Parameterized):
             schema=event.schema, description=event.description,
             requested_at=event.timestamp, run_id=event.run_id,
             labels=dict(event.labels) if event.labels else None, flagged=event.reason, timeout=event.timeout,
+            allow_for_chat=event.allow_for_chat,
         )
         self.approvals = {**self.approvals, event.tool_call_id: request}
         self.pending_approvals = [*self.pending_approvals, request]
@@ -1244,7 +1272,10 @@ class RunState(param.Parameterized):
             status="approved" if event.approved else "denied",
             final_args=event.args if event.approved else None,
             reason=event.reason, user=event.user, actor=event.actor, resolved_at=event.timestamp,
+            for_chat=bool(event.for_chat and event.approved and request.allow_for_chat),
         )
+        if request.for_chat and request.tool_name not in self.allowed_tools:
+            self.allowed_tools = [*self.allowed_tools, request.tool_name]
         self.pending_approvals = [r for r in self.pending_approvals if r is not request]
         if call := self.tool_calls.get(event.tool_call_id):
             if event.approved:

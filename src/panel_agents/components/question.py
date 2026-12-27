@@ -140,6 +140,10 @@ class QuestionCard(Viewer):
         Whether the card is embedded inside another card such as ``ToolCallCard``,
         which drops its outer border.""")
 
+    show_title = param.Boolean(default=True, constant=True, doc="""
+        Whether the form starts with "Question for you", e.g. off where the
+        host, such as ``PendingDock``, titles it already.""")
+
     readonly = param.Boolean(default=False, constant=True, doc="""
         Whether pending questions are shown without the inputs answering
         them, e.g. in a view of the run rather than the chat.""")
@@ -298,7 +302,7 @@ class QuestionCard(Viewer):
                 numbered = len(self._fields) > 1
                 actions = pmui.Row(pn.Spacer(sizing_mode="stretch_width"), self._skip, self._send, sizing_mode="stretch_width", margin=0)
                 self._form = pmui.Column(
-                    self._title, *(f.view(numbered) for f in self._fields), self._error, actions,
+                    *([self._title] if self.show_title else []), *(f.view(numbered) for f in self._fields), self._error, actions,
                     sizing_mode="stretch_width", margin=0,
                 )
             if self._form is not None:

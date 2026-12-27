@@ -329,7 +329,7 @@ def test_agent_chat_docks_notices_above_input():
     chat.notices.show("a", Notice(title="A"))
 
     composer = chat.feed._input_container.objects[0]
-    assert list(composer.objects) == [chat.notices, chat.feed._input_layout]
+    assert list(composer.objects) == [chat.notices, chat.pending_dock.__panel__(), chat.feed._input_layout]
     assert chat.feed.active_widget is chat.feed._widget
     assert chat.notices.visible
 
@@ -344,10 +344,10 @@ def test_agent_chat_queues_next_question_while_running():
     asyncio.run(chat.submit("first"))
     asyncio.run(chat.submit("second"))
 
-    assert chat.queued == "second"
+    assert chat.queued == ["first", "second"]
     assert sent == []
-    assert chat.notices.items[0]["title"] == "Next: second"
-    assert chat.notices.items[0]["group"] == "needs_you"
+    assert [item["title"] for item in chat.notices.items] == ["Next: first", "Next: second"]
+    assert {item["group"] for item in chat.notices.items} == {"needs_you"}
 
 
 def test_agent_chat_queued_question_cancelled_by_dismiss():
@@ -359,7 +359,7 @@ def test_agent_chat_queued_question_cancelled_by_dismiss():
 
     _send(chat.notices, "dismiss", item["id"])
 
-    assert chat.queued is None
+    assert chat.queued == []
     assert chat.notices.items == []
     asyncio.run(chat.submit("again"))
     assert chat.notices.items[0]["title"] == "Next: again"
@@ -378,7 +378,7 @@ def test_agent_chat_sends_queued_question_when_run_ends(monkeypatch):
     state.running = False
 
     assert sent == ["next one"]
-    assert chat.queued is None
+    assert chat.queued == []
     assert chat.notices.items == []
 
 
@@ -390,7 +390,7 @@ def test_agent_chat_without_queue_refuses_while_running():
 
     assert chat.feed._widget.disabled_enter
     asyncio.run(chat.submit("ignored"))
-    assert chat.queued is None
+    assert chat.queued == []
     assert sent == []
 
 
@@ -429,17 +429,17 @@ def test_agent_chat_cancel_queued():
     asyncio.run(chat.submit("later"))
     chat.cancel_queued()
 
-    assert chat.queued is None
+    assert chat.queued == []
     assert chat.notices.items == []
 
 
-@pytest.mark.parametrize("clear", [{"id": "agent-chat-queued"}, {"group": "needs_you"}, {}])
+@pytest.mark.parametrize("clear", [{"id": "agent-chat-queued-1"}, {"group": "needs_you"}, {}])
 def test_agent_chat_clearing_the_queued_notice_drops_the_question(monkeypatch, clear):
     chat, state, sent = _queued_chat(monkeypatch)
     asyncio.run(chat.submit("ghost question"))
 
     chat.notices.clear(**clear)
-    assert chat.queued is None
+    assert chat.queued == []
     state.running = False
     assert sent == []
 
@@ -449,7 +449,7 @@ def test_agent_chat_queued_question_keeps_its_mentions_only(monkeypatch):
     chat.mentions = [Mention("TableA")]
     asyncio.run(chat.submit("plot it"))
     assert chat.mentions == []
-    assert chat.queued == "@TableA plot it"
+    assert chat.queued == ["@TableA plot it"]
 
     chat.mentions = [Mention("TableB")]
     state.running = False
@@ -481,5 +481,64 @@ def test_agent_chat_stop_drops_the_queued_question(monkeypatch):
     chat._on_stop()
 
     assert runner.runs == []
-    assert chat.queued is None
+    assert chat.queued == []
     assert chat.notices.items == []
+
+
+def test_agent_chat_sends_queued_questions_one_run_at_a_time(monkeypatch):
+    chat, state, sent = _queued_chat(monkeypatch)
+    asyncio.run(chat.submit("first"))
+    asyncio.run(chat.submit("second"))
+
+    state.running = False
+    assert sent == ["first"]
+    assert chat.queued == ["second"]
+
+    state.running = True
+    state.running = False
+    assert sent == ["first", "second"]
+    assert chat.queued == []
+
+
+def test_agent_chat_removes_one_queued_question_by_its_row():
+    state = RunState()
+    chat = AgentChat(state=state, callback=lambda text: None, queue_while_running=True)
+    state.running = True
+    for text in ("a", "b", "c"):
+        asyncio.run(chat.submit(text))
+
+    _send(chat.notices, "dismiss", chat.notices.items[1]["id"])
+
+    assert chat.queued == ["a", "c"]
+    assert [item["title"] for item in chat.notices.items] == ["Next: a", "Next: c"]
+
+
+def test_agent_chat_edits_a_queued_question_in_place(monkeypatch):
+    chat, state, sent = _queued_chat(monkeypatch)
+    for text in ("a", "b", "c"):
+        asyncio.run(chat.submit(text))
+    row = chat.notices.items[1]
+    assert row["actions"][0]["label"] == "Edit"
+
+    _send(chat.notices, "action", row["id"], action=0)
+
+    assert chat.feed._widget.value_input == "b"
+    assert [item["title"] for item in chat.notices.items] == ["Next: a", "Editing: b", "Next: c"]
+    asyncio.run(chat.submit("b, but by region"))
+
+    assert chat.queued == ["a", "b, but by region", "c"]
+    assert [item["title"] for item in chat.notices.items] == ["Next: a", "Next: b, but by region", "Next: c"]
+    assert sent == []
+
+
+def test_agent_chat_waits_for_the_edit_of_the_next_question(monkeypatch):
+    chat, state, sent = _queued_chat(monkeypatch)
+    asyncio.run(chat.submit("draft"))
+    chat.edit_queued(0)
+
+    state.running = False
+    assert sent == []
+
+    asyncio.run(chat.submit("final"))
+    assert sent == ["final"]
+    assert chat.queued == []

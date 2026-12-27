@@ -85,7 +85,7 @@ from .model_trace import (
 )
 
 _log = logging.getLogger(__name__)
-from ..state import ApprovalRequest, QuestionRequest, RunState, _new_id
+from ..state import ApprovalRequest, QuestionRequest, RunState, _new_id, _session_user
 
 __all__ = [
     "ActionToolset",
@@ -685,7 +685,9 @@ class _RunCapability(AbstractCapability[Any]):
             if ctx.tool_call_id:
                 runner._validated[ctx.tool_call_id] = validated
             policy = runner.approval_policy
-            return policy is not None and policy.requires_approval(tool_def.name, validated)
+            return policy is not None and policy.requires_approval(
+                tool_def.name, validated, allowed_tools=runner.state.allowed_tools,
+            )
 
         return _RecordingApprovalToolset(toolset, needs_approval, runner=runner)
 
@@ -815,6 +817,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     thread_id: str | None = None
     agent_name: str | None = None
     input: Any = None
+    user: str | None = None
     tool_defs: dict[str, ToolDefinition] = field(default_factory=dict)
     validated_args: dict[str, dict[str, Any]] = field(default_factory=dict)
     approval_policy: ApprovalPolicy | None = None
@@ -846,7 +849,9 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             self._handling_event = False
 
     async def before_stream(self) -> AsyncIterator[ev.Event]:
-        yield ev.RunStarted(run_id=self.run_id, thread_id=self.thread_id, agent_name=self.agent_name, input=self.input)
+        yield ev.RunStarted(
+            run_id=self.run_id, thread_id=self.thread_id, agent_name=self.agent_name, input=self.input, user=self.user,
+        )
 
     async def after_stream(self) -> AsyncIterator[ev.Event]:
         if self.error is None and self._result is not None:
@@ -936,6 +941,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             labels=dict(rule.labels) if rule is not None and rule.labels else None,
             reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
             timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
+            allow_for_chat=bool(rule is not None and rule.allow_for_chat),
         ))
 
     async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[ev.Event]:
@@ -1315,7 +1321,7 @@ class AgentRunner(param.Parameterized):
         self._token = CancellationToken()
         stream = _PanelEventStream(
             run_id=run_id, thread_id=self.thread_id, agent_name=self.agent.name,
-            input=prompt, tool_defs=self._tool_defs, validated_args=self._validated,
+            input=prompt, user=_session_user(), tool_defs=self._tool_defs, validated_args=self._validated,
             approval_policy=self.approval_policy,
         )
         self._stream = stream
@@ -1378,7 +1384,8 @@ class AgentRunner(param.Parameterized):
         for request in list(self.state.pending_approvals):
             if request.run_id == stream.run_id:
                 self._apply_own_decision(ev.ApprovalResolved(
-                    tool_call_id=request.tool_call_id, approved=False, reason=error.message, run_id=stream.run_id,
+                    tool_call_id=request.tool_call_id, approved=False, reason=error.message, actor="run",
+                    run_id=stream.run_id,
                 ))
         self._close_questions(stream.run_id, error.message)
         request = self._capability.failed_request() if self._capability is not None else None

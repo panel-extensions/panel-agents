@@ -12,7 +12,7 @@ PUBLIC = {
         "ApprovalCard", "ApprovalPolicy", "ApprovalQueue",
         "ApprovalRequest", "ApprovalRule", "Artifact", "ArtifactAction", "ArtifactCell", "ArtifactPane", "ArtifactStore", "ArtifactVersion", "ArtifactView",
         "AuditLog", "GuardrailLog", "HistoryRecorder", "Mention", "MessageState", "ModelCallCard", "ModelCallState",
-        "ModelChoice", "ModelPicker", "Notice", "NoticeAction", "NoticeStack", "QuestionCard", "QuestionRequest", "Recorder", "RunInfo", "RunSpan", "RunState",
+        "ModelChoice", "ModelPicker", "Notice", "NoticeAction", "NoticeStack", "PendingDock", "QuestionCard", "QuestionRequest", "Recorder", "RunInfo", "RunSpan", "RunState",
         "RunTrace", "SchemaForm", "Snackbar", "SpanError", "SpanView", "StepItem", "StepList", "ToolCallCard", "ToolCallState",
         "current_run_id", "current_tool_call_id", "dump_events", "events",
         "load_events", "load_history", "load_state", "register_capability_kind", "register_diff", "register_renderer",
@@ -28,7 +28,7 @@ PUBLIC = {
     "panel_agents.context": ["current_run_id", "current_tool_call_id"],
     "panel_agents.components": [
         "AgentChat", "AgentDrawer", "AnswerAction", "AnswerCard", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell", "ArtifactPane",
-        "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard", "ModelChoice", "ModelPicker", "Notice", "NoticeAction", "NoticeStack", "QuestionCard",
+        "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard", "ModelChoice", "ModelPicker", "Notice", "NoticeAction", "NoticeStack", "PendingDock", "QuestionCard",
         "RunTrace", "SchemaForm", "Snackbar", "SpanView", "StepItem", "StepList", "ToolCallCard", "approval_factory", "question_factory",
         "register_renderer", "render",
     ],

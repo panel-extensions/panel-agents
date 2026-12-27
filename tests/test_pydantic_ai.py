@@ -734,3 +734,56 @@ if __name__ == "__main__":
             await run_sql_agent(state)
 
     asyncio.run(main())
+
+
+def posting_agent():
+    def model(messages, info):
+        returns = tool_returns(messages)
+        n = sum(1 for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart))
+        if len(returns) < n:
+            return ModelResponse(parts=[ToolCallPart("post", {"channel": "#ops"}, tool_call_id=f"call-{n}")])
+        return ModelResponse(parts=[TextPart(f"Tool said: {returns[-1].content}")])
+
+    agent = Agent(streaming(model))
+
+    @agent.tool_plain
+    def post(channel: str) -> str:
+        """Post to a channel."""
+        return f"posted to {channel}"
+
+    return agent
+
+
+@pytest.mark.parametrize("allow_for_chat", [True, False])
+async def test_approving_for_the_chat_lets_later_calls_run_without_asking(allow_for_chat):
+    policy = ApprovalPolicy([ApprovalRule("post", allow_for_chat=allow_for_chat)])
+    runner = make_runner(posting_agent(), approval_policy=policy)
+    resolve_on_request(runner.state, approved=True, for_chat=allow_for_chat)
+
+    assert await runner.run("Post it") == "Tool said: posted to #ops"
+    assert await runner.run("Post again") == "Tool said: posted to #ops"
+
+    asked = [e.tool_call_id for e in of_type(runner.state, ev.ApprovalRequested)]
+    assert asked == (["call-1"] if allow_for_chat else ["call-1", "call-2"])
+    assert runner.state.approvals["call-1"].allow_for_chat is allow_for_chat
+    assert runner.state.allowed_tools == (["post"] if allow_for_chat else [])
+    assert RunState.from_events(runner.state.events).allowed_tools == runner.state.allowed_tools
+
+
+async def test_the_run_records_who_asked_and_closes_its_approvals_as_not_decided(monkeypatch):
+    import panel as pn
+
+    monkeypatch.setattr(type(pn.state), "user", property(lambda self: "alice"))
+    runner = make_runner(approval_agent())
+
+    def callback(event):
+        if isinstance(event, ev.ApprovalRequested):
+            asyncio.get_running_loop().call_soon(runner.cancel)
+
+    runner.state.subscribe(callback)
+    await runner.run("Clean up")
+
+    assert runner.state.runs[runner.run_id].user == "alice"
+    assert runner.state.requester(runner.run_id) == "alice"
+    request = runner.state.approvals["call-1"]
+    assert (request.status, request.actor, request.user) == ("denied", "run", None)

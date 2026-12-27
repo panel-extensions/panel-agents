@@ -269,12 +269,18 @@ class ApprovalCard(Viewer):
         Embedded cards drop their outer border, hide the repeated tool title and
         place the description beside the edit toggle.""")
 
+    show_actions = param.Boolean(default=True, doc="""
+        Whether the card shows its reason field and decision buttons. A
+        host deciding through its own controls, such as ``PendingDock``,
+        hides them and passes the reason to ``approve`` and ``deny``.""")
+
     def __init__(self, request: ApprovalRequest | None = None, state: RunState | None = None, **params):
         if request is not None:
             params["request"] = request
         if state is not None:
             params["state"] = state
         super().__init__(**params)
+        self._given_reason: str | None = None
         self._form: SchemaForm | None = None
         self._args_pane = pn.pane.HTML(_args_html(self.request.args), stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(0, 4))
         self._diff_pane = pn.pane.HTML("", stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(0, 4))
@@ -342,7 +348,7 @@ class ApprovalCard(Viewer):
         self._update_controls()
         self._on_status()
 
-    @param.depends("embedded", watch=True)
+    @param.depends("embedded", "show_actions", watch=True)
     def _sync_embedded(self):
         self._title.visible = not self.embedded
         if self.embedded:
@@ -382,6 +388,8 @@ class ApprovalCard(Viewer):
                 variant="outlined", margin=(6, 0),
                 sx={"padding": "12px 14px", "borderLeft": "4px solid", "borderLeftColor": "warning.main", "borderRadius": "8px"},
             )
+        if not self.show_actions:
+            body = [o for o in body if o is not self._reason and o is not self._actions_row]
         self._pending_view.objects = body
 
     def __panel__(self):
@@ -495,6 +503,8 @@ class ApprovalCard(Viewer):
         return self.require_reason == "always" or (self.require_reason == "edit" and self.is_edited)
 
     def _reason_text(self) -> str:
+        if self._given_reason is not None:
+            return self._given_reason.strip()
         return (self._reason.value_input or self._reason.value or "").strip()
 
     def _check(self, approved: bool) -> str | None:
@@ -505,7 +515,8 @@ class ApprovalCard(Viewer):
         mode = self.require_reason
         needs_reason = mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and approved and self.is_edited)
         if needs_reason and not self._reason_text():
-            self._reason.param.update(error_state=True, helper_text="Please give a reason.")
+            if self._given_reason is None:
+                self._reason.param.update(error_state=True, helper_text="Please give a reason.")
             return "A reason is required for this decision."
         self._reason.error_state = False
         if approved and self.editing and self._form is not None and self._form.validate():
@@ -514,15 +525,27 @@ class ApprovalCard(Viewer):
             return f"You are not permitted to {_lower(self.resolved_labels['approve'])} the call with these arguments."
         return None
 
-    def approve(self) -> bool:
-        """Approve the call, with edits if any. Returns whether it was resolved."""
-        return self._resolve(True)
+    def approve(self, reason: str | None = None, for_chat: bool = False) -> bool:
+        """
+        Approve the call, with edits if any. Returns whether it was resolved.
 
-    def deny(self) -> bool:
-        """Deny the call. Returns whether it was resolved."""
-        return self._resolve(False)
+        ``reason`` replaces the card's own reason field, and ``for_chat``
+        approves the tool for the rest of the chat where the request allows it.
+        """
+        return self._resolve(True, reason, for_chat)
 
-    def _resolve(self, approved: bool) -> bool:
+    def deny(self, reason: str | None = None) -> bool:
+        """Deny the call, with ``reason`` in place of the card's own field. Returns whether it was resolved."""
+        return self._resolve(False, reason)
+
+    def _resolve(self, approved: bool, reason: str | None = None, for_chat: bool = False) -> bool:
+        self._given_reason = reason
+        try:
+            return self._decide(approved, for_chat)
+        finally:
+            self._given_reason = None
+
+    def _decide(self, approved: bool, for_chat: bool) -> bool:
         if error := self._check(approved):
             self.error = error
             return False
@@ -533,7 +556,7 @@ class ApprovalCard(Viewer):
         try:
             self.state.resolve_approval(
                 self.request.tool_call_id, approved, args=args,
-                reason=self._reason_text() or None, user=self.current_user,
+                reason=self._reason_text() or None, user=self.current_user, for_chat=for_chat,
             )
         except (PermissionError, ValueError) as e:
             self.error = str(e)
@@ -548,7 +571,14 @@ class ApprovalCard(Viewer):
         edits = _diff_args(request.args, request.final_args) if approved and request.final_args is not None else []
         labels = self.resolved_labels
         verdict = (labels["approved_edited"] if edits else labels["approved"]) if approved else labels["denied"]
-        if request.user:
+        undecided = not approved and request.actor == "run"
+        if undecided:
+            verdict = "Not decided"
+        elif approved and request.for_chat:
+            verdict = f"{verdict} for this chat"
+        if undecided:
+            who = " · the run stopped"
+        elif request.user:
             who = f" by **{_escape_markdown(request.user)}**"
         elif request.actor == "timeout":
             who = " automatically"
@@ -560,28 +590,27 @@ class ApprovalCard(Viewer):
         items = [
             pmui.Row(
                 pmui.Chip(
-                    label=verdict, color="success" if approved else "error", size="small",
-                    icon="check_circle" if approved else "cancel", margin=(0, 8, 0, 0),
+                    label=verdict, color="success" if approved else ("default" if undecided else "error"), size="small",
+                    icon="check_circle" if approved else ("do_not_disturb_on" if undecided else "cancel"), margin=(0, 8, 0, 0),
                 ),
                 pmui.Typography(f"**{_escape_markdown(request.tool_name)}**{who}{when}", variant="body2", margin=0, plugins=[inert_markdown], disable_math=True),
                 sizing_mode="stretch_width", margin=0, align="center",
             )
         ]
-        if request.reason:
+        if request.reason and not undecided:
             items.append(_plain_typography(f"“{request.reason}”", variant="body2", color="text.secondary", margin=(6, 0, 0, 2), sx={"fontStyle": "italic"}))
         if edits:
             items.append(pn.pane.HTML(_diff_html(edits), stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(6, 0, 0, 2)))
         self._layout.objects = [pmui.Column(*items, sizing_mode="stretch_width", margin=0)]
+        color = "success.main" if approved else ("text.disabled" if undecided else "error.main")
         if self.embedded:
             self._layout.sx = {
                 "padding": "4px 0 4px 10px", "border": 0, "borderLeft": "3px solid",
-                "borderRadius": 0, "background": "transparent",
-                "borderLeftColor": "success.main" if approved else "error.main",
+                "borderRadius": 0, "background": "transparent", "borderLeftColor": color,
             }
         else:
             self._layout.sx = {
-                "padding": "8px 12px", "borderLeft": "4px solid", "borderRadius": "8px",
-                "borderLeftColor": "success.main" if approved else "error.main",
+                "padding": "8px 12px", "borderLeft": "4px solid", "borderRadius": "8px", "borderLeftColor": color,
             }
 
 

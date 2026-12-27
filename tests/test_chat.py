@@ -5,6 +5,7 @@ from panel.models.esm import DataEvent
 
 from panel_agents import RunState
 from panel_agents import events as ev
+from panel_agents.components.approval import ApprovalCard
 from panel_agents.components.chat import AgentChat, Mention
 from panel_agents.components.model_call import ModelCallCard
 from panel_agents.components.tool_call import ToolCallCard
@@ -156,7 +157,7 @@ async def test_submit_ignored_while_running():
 
 def test_approval_factory_reaches_cards():
     state = RunState(flush_interval=0)
-    chat = AgentChat(state, approval_factory=lambda request, run_state: pn.pane.Markdown(request.tool_name))
+    chat = AgentChat(state, approval_factory=lambda request, run_state: pn.pane.Markdown(request.tool_name), dock_pending=False)
     state.apply(ev.ApprovalRequested(tool_call_id="t1", tool_name="drop_table"))
     card = chat.view_for(state.tool_calls["t1"])
     assert card._approval[0].object == "drop_table"
@@ -194,8 +195,12 @@ def test_approval_card_is_default():
 
     state = RunState(flush_interval=0)
     chat = AgentChat(state)
+    timeline = AgentChat(state, dock_pending=False)
     state.apply(ev.ApprovalRequested(tool_call_id="t1", tool_name="drop_table", args={"table": "a"}))
     card = chat.view_for(state.tool_calls["t1"])
+    assert card.docked and not card._approval.visible
+    assert isinstance(chat.pending_dock.card, ApprovalCard) and chat.pending_dock.card.request is state.approvals["t1"]
+    card = timeline.view_for(state.tool_calls["t1"])
     assert card.approval_factory is approval_factory
     assert card._approval.visible and len(card._approval) == 1
 

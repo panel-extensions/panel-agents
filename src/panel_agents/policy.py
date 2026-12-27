@@ -52,6 +52,12 @@ class ApprovalRule:
         Seconds to wait for a decision before the call is denied, with
         the reason recorded, so a run nobody attends still finishes.
         None uses the policy's ``timeout``.
+    allow_for_chat
+        Whether the person deciding a call may approve the tool for the
+        rest of the chat ("Allow for this chat" in the chat's approval
+        menu), after which its calls under this rule run without asking.
+        Off by default; leave it off for tools that save, delete, share or
+        publish, whose every call deserves a look.
     """
 
     tool: str
@@ -63,6 +69,8 @@ class ApprovalRule:
     labels: Mapping[str, str] | None = None
 
     timeout: float | None = None
+
+    allow_for_chat: bool = False
 
     def __post_init__(self):
         if self.timeout is not None and self.timeout <= 0:
@@ -137,9 +145,17 @@ class ApprovalPolicy:
         """The first rule matching the call, if any."""
         return next((rule for rule in self.rules if rule.matches(tool_name, args)), None)
 
-    def requires_approval(self, tool_name: str, args: dict[str, Any] | None = None) -> bool:
-        """Whether a call to ``tool_name`` with ``args`` must be approved before it runs."""
-        return self.rule_for(tool_name, args) is not None
+    def requires_approval(
+        self, tool_name: str, args: dict[str, Any] | None = None, *, allowed_tools: Collection[str] = (),
+    ) -> bool:
+        """
+        Whether a call to ``tool_name`` with ``args`` must be approved before
+        it runs. ``allowed_tools`` are the tools approved for the rest of the
+        chat (``RunState.allowed_tools``); they need no approval under a
+        rule with ``allow_for_chat``.
+        """
+        rule = self.rule_for(tool_name, args)
+        return rule is not None and not (rule.allow_for_chat and tool_name in allowed_tools)
 
     def can_approve(self, request: ApprovalRequest, user: str | None) -> bool:
         """
