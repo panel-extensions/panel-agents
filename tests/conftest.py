@@ -1,6 +1,7 @@
 """Holds fixtures and configuration for the test suite."""
 
 import pytest
+from panel.config import config
 from panel.io.state import state
 from panel.tests.conftest import comm, document  # noqa
 
@@ -49,7 +50,11 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture(autouse=True)
 def cleanup_panel_servers():
     """Stop threaded Panel servers after each test."""
+    # Touching pn.ui outside a session sets the global design, which would
+    # otherwise leak Material defaults (e.g. Paper margins) into later tests.
+    design = config.design
     try:
         yield
     finally:
         state.reset()
+        config.design = design
