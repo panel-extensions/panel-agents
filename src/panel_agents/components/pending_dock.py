@@ -32,8 +32,8 @@ _Pending = ApprovalRequest | QuestionRequest
 _ALLOW_FOR_CHAT = "Allow for this chat"
 
 _KEYS_ESM = """
-// The dock's shortcuts, taken before the composer sees the key and only for keys typed in the dock's composer or
-// with nothing focused: Escape focuses Deny and Cmd/Ctrl+Enter approves; for questions 1-9 pick one of the options
+// The dock's shortcuts, taken before the composer sees the key and only for keys typed in the dock's composer or,
+// when it is the only dock waiting on the page, with nothing focused: Escape focuses Deny and Cmd/Ctrl+Enter approves; for questions 1-9 pick one of the options
 // shown (unless the box holds a typed answer) and Enter moves on or sends. Every message names the item and step it
 // was typed at, and held keys repeat nothing, so one keystroke never decides the item shown after it.
 const scopeOf = (el) => {
@@ -57,6 +57,10 @@ const deep = (root, selector) => {
   return null
 }
 
+const visible = (node) => !!node && node.isConnected && node.getClientRects().length > 0
+
+const docks = (globalThis.__panelAgentsPendingDocks ??= new Set())
+
 const isText = (node) => node?.tagName === "TEXTAREA" || (node?.tagName === "INPUT" && ["text", "search", ""].includes(node.type))
 
 export function render({ model, el }) {
@@ -73,6 +77,8 @@ export function render({ model, el }) {
     const target = path[0]
     const idle = target === document.body || target === document.documentElement
     if (!idle && !(scope && path.includes(scope))) return
+    // With nothing focused a key belongs to a dock only when it is the one dock on the page waiting for one.
+    if (idle && [...docks].filter((dock) => dock.active()).length !== 1) return
     const plain = !e.metaKey && !e.ctrlKey && !e.altKey
     if (mode === "approval") {
       if (e.key === "Escape" && plain) {
@@ -91,8 +97,13 @@ export function render({ model, el }) {
       take(e, { key: "pick", number: Number(e.key) })
     }
   }
+  const entry = { active: () => !!model.mode && visible(scopeOf(el) ?? el) }
+  docks.add(entry)
   window.addEventListener("keydown", onKeydown, true)
-  model.on("remove", () => window.removeEventListener("keydown", onKeydown, true))
+  model.on("remove", () => {
+    docks.delete(entry)
+    window.removeEventListener("keydown", onKeydown, true)
+  })
 }
 """
 

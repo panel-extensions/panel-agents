@@ -566,3 +566,15 @@ def test_tool_call_card_keeps_its_question_card_while_pending():
     assert card._question_card is widget and widget.answers[0] == {"header": "Region", "custom_answer": "Nordics"}
     card.question_factory = lambda request, state: question_factory(request, state, allow_custom=False)
     assert card._question_card is not widget and not card._question_card.allow_custom
+
+
+async def test_a_question_reusing_the_id_another_run_waits_on_is_declined():
+    runner = make_runner()
+    state = runner.state
+    state.apply(ev.RunStarted(run_id="other"))
+    state.apply(ev.QuestionAsked(tool_call_id="q-1", tool_name="ask_user_question", questions=QUESTIONS, run_id="other"))
+    on_question(state, lambda e: state.answer_question("q-1", ANSWERS))
+
+    assert await asyncio.wait_for(runner.run("Build the report"), 5) == DECLINED
+    request = state.questions["q-1"]
+    assert (request.run_id, request.status) == ("other", "answered")

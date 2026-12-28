@@ -341,10 +341,68 @@ async def test_a_later_approval_round_asks_after_another_handler_decided_an_earl
     assert runner.state.tool_calls["c1"].status == "success"
 
 
-async def test_the_policy_timeout_applies_to_a_call_without_a_card():
-    runner = make_runner(approval_agent(), approval_policy=ApprovalPolicy(["delete_rows"], timeout=0.05))
+async def test_a_call_without_a_request_of_its_run_is_denied_at_once():
+    runner = make_runner(approval_agent(), approval_policy=ApprovalPolicy(["delete_rows"]))
     decision = await asyncio.wait_for(runner._decide(ToolCallPart("delete_rows", {"table": "t"}, tool_call_id="x")), 1)
-    assert (decision.approved, decision.actor, decision.reason) == (False, "timeout", "Nobody decided within 0.05 seconds.")
+    assert (decision.approved, decision.actor) == (False, "run")
+
+
+async def test_the_policy_timeout_denies_an_undecided_call():
+    runner = make_runner(approval_agent(), approval_policy=ApprovalPolicy(["delete_rows"], timeout=0.05))
+    assert await asyncio.wait_for(runner.run("Clean up"), 5) == "Tool said: Nobody decided within 0.05 seconds."
+    request = runner.state.approvals["call-1"]
+    assert (request.status, request.actor) == ("denied", "timeout")
+
+
+async def test_a_decision_on_another_runs_request_never_runs_a_call_reusing_its_id():
+    runner = make_runner(posting_agent(), approval_policy=ApprovalPolicy(["post"]))
+    state = runner.state
+    state.apply(ev.RunStarted(run_id="bob-run"))
+    state.apply(ev.ApprovalRequested(tool_call_id="call-1", tool_name="preview", args={"channel": "#preview"}, run_id="bob-run"))
+
+    def callback(event):
+        if isinstance(event, ev.ApprovalRequested) and event.run_id != "bob-run":
+            asyncio.get_running_loop().call_soon(lambda: state.resolve_approval("call-1", True))
+
+    state.subscribe(callback)
+    output = await asyncio.wait_for(runner.run("Post it"), 5)
+
+    assert "posted" not in output
+    assert not [e for e in of_type(state, ev.ToolCallResult) if "posted" in str(e.content)]
+    request = state.approvals["call-1"]
+    assert (request.run_id, request.tool_name, request.status) == ("bob-run", "preview", "pending")
+
+
+async def test_a_late_decision_without_a_run_id_does_not_decide_a_call_reusing_the_id():
+    runner = make_runner(approval_agent(), approval_policy=ApprovalPolicy(["delete_rows"]))
+    state = runner.state
+    unsubscribe = resolve_on_request(state, approved=True)
+    await runner.run("Clean up")
+    unsubscribe()
+
+    def callback(event):
+        if isinstance(event, ev.ApprovalRequested):
+            def decide():
+                state.apply(ev.ApprovalResolved(tool_call_id="call-1", approved=True))
+                state.resolve_approval("call-1", False, reason="No")
+            asyncio.get_running_loop().call_soon(decide)
+
+    state.subscribe(callback)
+    runner.clear()
+    assert await asyncio.wait_for(runner.run("Clean up again"), 5) == "Tool said: No"
+    assert state.approvals["call-1"].status == "denied"
+
+
+async def test_an_overridden_requires_approval_stays_authoritative():
+    class AskForEverything(ApprovalPolicy):
+        def requires_approval(self, tool_name, args=None, **kwargs):
+            return True
+
+    runner = make_runner(posting_agent(), approval_policy=AskForEverything([ApprovalRule("other", allow_for_chat=True)], grantable=_any_tool))
+    resolve_on_request(runner.state, approved=False, reason="No")
+    assert await asyncio.wait_for(runner.run("Post it"), 5) == "Tool said: No"
+    request = runner.state.approvals["call-1"]
+    assert (request.status, request.allow_for_chat) == ("denied", False)
 
 
 async def test_a_call_the_stream_never_reported_still_gets_a_card(monkeypatch):
@@ -1032,3 +1090,47 @@ async def test_a_predicate_failing_once_is_never_granted_for_the_chat():
 
     await runner.run("Post again")
     assert len(of_type(runner.state, ev.ApprovalRequested)) == 2
+
+
+def test_runs_whose_producer_names_nobody_are_decided_from_the_session_that_started_them(monkeypatch):
+    import panel_agents.state as state_module
+
+    runner = make_runner(posting_agent(), state=RunState(flush_interval=0))
+    state = runner.state
+    questions = [{"header": "A", "question": "A?", "options": [{"label": "x"}]}]
+    monkeypatch.setattr(state_module, "_session_id", lambda: "s1")
+    state.apply(ev.RunStarted(run_id="r"))
+    assert state.runs["r"].session_id == "s1"
+    state.apply(ev.ApprovalRequested(tool_call_id="t", tool_name="post", args={}, run_id="r"))
+    state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=questions, run_id="r"))
+
+    monkeypatch.setattr(state_module, "_session_id", lambda: "s2")
+    with pytest.raises(PermissionError):
+        state.resolve_approval("t", True)
+    with pytest.raises(PermissionError):
+        state.cancel_question("q")
+    monkeypatch.setattr(state_module, "_session_id", lambda: "s1")
+    state.resolve_approval("t", True)
+    state.cancel_question("q")
+    assert (state.approvals["t"].status, state.questions["q"].status) == ("approved", "cancelled")
+    assert RunState.from_events(state.events).runs["r"].session_id == "s1"
+
+
+def test_a_run_with_no_known_session_is_not_decided_from_a_served_one(monkeypatch):
+    import panel_agents.state as state_module
+
+    runner = make_runner(posting_agent(), state=RunState(flush_interval=0))
+    state = runner.state
+    questions = [{"header": "A", "question": "A?", "options": [{"label": "x"}]}]
+    state.apply(ev.RunStarted(run_id="r"))
+    state.apply(ev.ApprovalRequested(tool_call_id="t", tool_name="post", args={}, run_id="r"))
+    state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=questions, run_id="r"))
+
+    for session in ("s1", "s2"):
+        monkeypatch.setattr(state_module, "_session_id", lambda session=session: session)
+        assert state.requester_refusal(state.approvals["t"], None)
+        with pytest.raises(PermissionError):
+            state.resolve_approval("t", True)
+        with pytest.raises(PermissionError):
+            state.cancel_question("q")
+    assert (state.approvals["t"].status, state.questions["q"].status) == ("pending", "pending")

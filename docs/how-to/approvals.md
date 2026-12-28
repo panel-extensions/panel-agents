@@ -47,7 +47,7 @@ queue = ApprovalQueue(runner.state, can_approve=policy.can_approve, require_reas
 
 ## Who decides
 
-By default only the person who asked for the run decides what it waits on (`RunState.decided_by = "requester"`), whether or not a rule matches the call, including calls from a tool that raises `ApprovalRequired` itself. Everyone else sees the request read-only with "Waiting for …", and `RunState.resolve_approval` raises `PermissionError` for them. A run nobody signed in for is decided only by an anonymous user from the browser session that started it.
+By default only the person who asked for the run decides what it waits on (`RunState.decided_by = "requester"`), whether or not a rule matches the call, including calls from a tool that raises `ApprovalRequired` itself. Everyone else sees the request read-only with "Waiting for …", and `RunState.resolve_approval` raises `PermissionError` for them. A run nobody signed in for is decided only by an anonymous user from the browser session that started it. When the code producing the events does not set `RunStarted.user` or `session_id`, the state records the session that applies the event; a run started outside any session, for example from a background thread, then cannot be decided from a browser at all, so record who asked on the event or delegate as below.
 
 Where someone other than the requester decides, for example admins named in `approvers` approving the calls of other people's runs, or app code deciding on the requester's behalf, delegate the decision to the policy:
 

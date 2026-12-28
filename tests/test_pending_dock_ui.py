@@ -12,8 +12,9 @@ from panel_agents import events as ev
 pytestmark = pytest.mark.ui
 
 
-def _chat(page, width=420, height=700, dark=False, **params):
-    state = RunState(flush_interval=0)
+def _chat(page, width=420, height=700, dark=False, decided_by="anyone", **params):
+    # The test applies runs outside the page's session, so nobody there could decide them as their requester.
+    state = RunState(flush_interval=0, decided_by=decided_by)
     chat = AgentChat(state=state, tool_labels={"post": "Post to Slack"}, queue_while_running=True, **params)
     page.set_viewport_size({"width": width + 40, "height": height})
     serve_component(page, pn.ui.Page(main=[pn.ui.Column(chat, width=width, height=height - 100)], dark_theme=dark))
@@ -76,7 +77,7 @@ def test_allow_for_chat_sits_in_the_more_menu(page):
 
 
 def test_others_see_the_approval_read_only(page):
-    chat, state = _chat(page)
+    chat, state = _chat(page, decided_by="requester")
     _ask(state, "t1", 1.0, user="alice")
 
     dock = page.locator(".pending-dock")
@@ -216,3 +217,41 @@ def test_digits_type_into_a_question_without_options(page):
     textarea.press("Enter")
     wait_until(lambda: state.questions["q1"].status == "answered", page)
     assert state.questions["q1"].answer_for("Year") == ["2026"]
+
+
+def _blur(page):
+    page.evaluate("""() => {
+        let node = document.activeElement
+        while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement
+        node?.blur()
+    }""")
+    wait_until(lambda: page.evaluate("document.activeElement === document.body"), page)
+
+
+def test_an_unfocused_shortcut_decides_nothing_while_two_chats_wait(page):
+    states = [RunState(flush_interval=0, decided_by="anyone") for _ in range(2)]
+    chats = [AgentChat(state=state, tool_labels={"post": "Post to Slack"}) for state in states]
+    page.set_viewport_size({"width": 900, "height": 700})
+    serve_component(page, pn.ui.Page(main=[pn.ui.Row(*(pn.ui.Column(chat, width=420, height=600) for chat in chats))]))
+    textareas = page.locator("textarea:not([aria-hidden])")
+    expect(textareas.nth(1)).to_be_visible()
+    for state in states:
+        _ask(state, "t1", 1.0)
+    expect(page.locator(".pending-dock")).to_have_count(2)
+
+    _blur(page)
+    page.keyboard.press("Control+Enter")
+    # A later round trip: anything the shortcut sent has arrived by the time this text does.
+    textareas.first.press_sequentially("ok")
+    wait_until(lambda: chats[0].feed._widget.value_input == "ok", page)
+    assert [state.approvals["t1"].status for state in states] == ["pending", "pending"]
+
+    textareas.first.press("Control+Enter")
+    wait_until(lambda: states[0].approvals["t1"].status == "approved", page)
+    assert states[1].approvals["t1"].status == "pending"
+
+    # With one dock left waiting, a key typed with nothing focused is its.
+    _blur(page)
+    wait_until(lambda: page.evaluate("[...globalThis.__panelAgentsPendingDocks].filter((d) => d.active()).length") == 1, page)
+    page.keyboard.press("Control+Enter")
+    wait_until(lambda: states[1].approvals["t1"].status == "approved", page)

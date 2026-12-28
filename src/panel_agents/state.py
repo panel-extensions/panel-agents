@@ -643,6 +643,10 @@ class RunState(param.Parameterized):
     conversation_id = param.String(default=None, allow_None=True, doc="""
         The conversation the latest run continued (``RunStarted.conversation_id``).""")
 
+    generation = param.Integer(default=0, constant=True, doc="""
+        Counts the calls to ``reset``, which starts another conversation: what
+        waited for the one before, such as queued follow-ups, watches it and is dropped.""")
+
     chat_grants = param.List(default=[], item_type=str, doc="""
         What was approved for the rest of the conversation, as
         ``ApprovalRequest.grant`` keys: calls falling under the same rule
@@ -724,6 +728,9 @@ class RunState(param.Parameterized):
         return lambda: self._subscribers.remove(callback)
 
     def reset(self):
+        # Announced first, so nothing waiting for the old conversation is sent once ``running`` drops below.
+        with param.edit_constant(self):
+            self.generation += 1
         self._events.clear()
         self._dropped = 0
         self._buffers.clear()
@@ -748,6 +755,10 @@ class RunState(param.Parameterized):
         # A decision the state refuses is neither logged nor published, so a recording replays to the live state.
         if isinstance(event, _DECISION_EVENTS) and not self._admits(event):
             return
+        if isinstance(event, ev.RunStarted) and event.parent_run_id is None and event.user is None and event.session_id is None:
+            # Producers that do not say who asked get the session applying the run, so anonymous runs are not
+            # decidable from every session; it is written to the event so a recording replays the same requester.
+            event.user, event.session_id = _session_user(), _session_id()
         events = self._events
         if events.maxlen is not None and len(events) == events.maxlen:
             self._dropped += 1
@@ -853,6 +864,9 @@ class RunState(param.Parameterized):
                 return False
         if event is self._trusted or (self._decision_check is None and self._answer_check is None):
             return True
+        # Tool-call ids are only unique within a run, so a live decision must name the run it decides for.
+        if request.run_id is not None and event.run_id != request.run_id:
+            return False
         if self.requester_refusal(request, event.user):
             return False
         if is_approval:
@@ -892,7 +906,8 @@ class RunState(param.Parameterized):
             return None if requester == user else f"Waiting for {requester}"
         if user is not None:
             return "Nobody signed in asked for this run, so only an anonymous user can decide it."
-        if run is not None and run.session_id is not None and run.session_id != _session_id():
+        # An unknown session never matches a served one; only outside a server (a script, a test) are both unknown.
+        if (run.session_id if run is not None else None) != _session_id():
             return "Waiting for the person who asked"
         return None
 
@@ -1393,7 +1408,7 @@ class RunState(param.Parameterized):
     def _on_question_asked(self, event: ev.QuestionAsked):
         if (request := self.questions.get(event.tool_call_id)) is not None:
             # The adapter asks again once the call reaches the person rather than an answerer of the run's own.
-            if event.answerable and not request.answerable and request.status == "pending":
+            if event.answerable and not request.answerable and request.status == "pending" and request.run_id == event.run_id:
                 request.answerable = True
                 self.pending_questions = [*self.pending_questions, request]
             return

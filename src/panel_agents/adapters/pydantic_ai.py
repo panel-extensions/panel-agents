@@ -113,6 +113,7 @@ _DENIED_MESSAGE = "The user denied this tool call."
 # pydantic-ai-harness's AskUser tool, matched by name so the adapter does not need the harness to import.
 _QUESTION_TOOL = "ask_user_question"
 
+_UNADMITTED_MESSAGE = "Another request with this tool call id is still waiting, so this call cannot be decided."
 _QUESTION_UNANSWERED = "The run ended before the questions were answered."
 
 
@@ -149,7 +150,7 @@ def _question_asked(requests: DeferredToolRequests, call: ToolCallPart, answerab
     )
 
 
-def _question_result(request: QuestionRequest) -> Any:
+def _question_result(request: QuestionRequest | ev.QuestionAsked, answered: bool = True) -> Any:
     """What the asking tool returns to the model for the answered or declined ``request``."""
     # Only the harness defers question calls, so it is installed whenever one arrives.
     from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, ask_user_result
@@ -157,7 +158,7 @@ def _question_result(request: QuestionRequest) -> Any:
     asked = AskUserRequest(
         questions=tuple(Question.model_validate(q) for q in request.questions), id=request.request_id or request.tool_call_id,
     )
-    if request.status != "answered":
+    if not answered or request.status != "answered":
         return ask_user_result(asked, AskUserResponse(cancelled=True))
     answers = tuple(
         AskUserAnswer(header=a["header"], selected=tuple(a["selected"]), custom_answer=a["custom_answer"])
@@ -687,6 +688,13 @@ class _RunCapability(AbstractCapability[Any]):
             policy = runner.approval_policy
             if policy is None:
                 return False
+            if type(policy).requires_approval is not ApprovalPolicy.requires_approval:
+                # An overridden hook stays authoritative; it gives no validated match, so nothing it asks for is
+                # offered for the chat.
+                match = (policy.rule_for(tool_def.name, validated), False)
+                if ctx.tool_call_id:
+                    runner._matches[ctx.tool_call_id] = match
+                return bool(policy.requires_approval(tool_def.name, validated))
             # The rule's ``when`` runs once per call: the request, its timeout and whether it may be granted all
             # follow this one match, so a predicate failing only sometimes cannot ask once and grant later.
             match = policy._first(tool_def.name, validated)
@@ -772,7 +780,10 @@ class _RunCapability(AbstractCapability[Any]):
             proposed = runner._validated.get(call.tool_call_id, call.args_as_dict())
             # The state only accepts permitted decisions; this guards against a policy changed in between.
             request = runner.state.approvals.get(call.tool_call_id)
-            if request is not None and (message := runner._refusal(request, decision.user, decision.args, True)):
+            if not runner._owns(request):
+                approvals[call.tool_call_id] = ToolDenied(_UNADMITTED_MESSAGE)
+                continue
+            if message := runner._refusal(request, decision.user, decision.args, True):
                 runner.state.apply(ev.ToolCallResult(tool_call_id=call.tool_call_id, content=message, is_error=True, run_id=runner.run_id))
                 approvals[call.tool_call_id] = ToolDenied(message)
                 continue
@@ -803,11 +814,15 @@ class _QuestionCapability(AbstractCapability[Any]):
             # Only now is it known that no answerer of the run's own took the call, so the person may answer it.
             event.run_id = runner.run_id
             runner.state.apply(event)
-        calls = [call for call, _ in asked]
-        await asyncio.gather(*(runner._wait_for_answer(call.tool_call_id) for call in calls))
+        # A call whose request the state did not admit for this run, e.g. another run waits on the same id, is declined.
+        owned = {call.tool_call_id for call, _ in asked if runner._owns(runner.state.questions.get(call.tool_call_id))}
+        await asyncio.gather(*(runner._wait_for_answer(tool_call_id) for tool_call_id in owned))
         results, answered_by = {}, {}
-        for call in calls:
-            request = runner.state.questions[call.tool_call_id]
+        for call, event in asked:
+            request = runner.state.questions.get(call.tool_call_id)
+            if call.tool_call_id not in owned:
+                results[call.tool_call_id] = _question_result(event, answered=False)
+                continue
             results[call.tool_call_id] = _question_result(request)
             if request.user:
                 answered_by[call.tool_call_id] = request.user
@@ -1211,24 +1226,28 @@ class AgentRunner(param.Parameterized):
         request = self.state.approvals.get(event.tool_call_id)
         if request is None or getattr(request, "_decision", None) is not event:
             return
+        if not self._owns(request):
+            return
         future = self._waiters.get(event.tool_call_id)
         if future is None:
             # The run may not have reached its approval handler yet.
-            if self.running and event.run_id == self.run_id:
-                self._early.setdefault(event.tool_call_id, event)
+            self._early.setdefault(event.tool_call_id, event)
         elif not future.done():
             future.set_result(event)
 
     def _on_answer(self, event: ev.QuestionAnswered):
         request = self.state.questions.get(event.tool_call_id)
-        if request is None or getattr(request, "_answer", None) is not event:
+        if request is None or getattr(request, "_answer", None) is not event or not self._owns(request):
             return
         future = self._answer_waiters.get(event.tool_call_id)
         if future is None:
-            if self.running and event.run_id == self.run_id:
-                self._early_answers.setdefault(event.tool_call_id, event)
+            self._early_answers.setdefault(event.tool_call_id, event)
         elif not future.done():
             future.set_result(event)
+
+    def _owns(self, request: ApprovalRequest | QuestionRequest | None) -> bool:
+        # Tool-call ids are only unique within a run, so a request another run holds under the same id is not this one's.
+        return request is not None and self.running and request.run_id is not None and request.run_id == self.run_id
 
     async def _wait_for_answer(self, tool_call_id: str) -> ev.QuestionAnswered:
         if tool_call_id in self._early_answers:
@@ -1291,21 +1310,19 @@ class AgentRunner(param.Parameterized):
     async def _decide(self, call: ToolCallPart) -> ev.ApprovalResolved:
         tool_call_id = call.tool_call_id
         request = self.state.approvals.get(tool_call_id)
-        if request is not None:
-            timeout = request.timeout
-        elif self.approval_policy is not None:
-            match = self._matches.get(tool_call_id)
-            args = self._validated.get(tool_call_id, call.args_as_dict())
-            timeout = self.approval_policy._timeout(match[0]) if match else self.approval_policy.timeout_for(call.tool_name, args)
-        else:
-            timeout = None
+        if not self._owns(request):
+            # The state did not admit this run's request, e.g. another run waits on the same id: nobody can decide it.
+            return ev.ApprovalResolved(
+                tool_call_id=tool_call_id, approved=False, reason=_UNADMITTED_MESSAGE, actor="run", run_id=self.run_id,
+            )
+        timeout = request.timeout
         if timeout is None:
             return await self._wait_for_decision(tool_call_id)
         try:
             return await asyncio.wait_for(self._wait_for_decision(tool_call_id), timeout)
         except TimeoutError:
             reason = f"Nobody decided within {_format_timeout(timeout)}."
-            if request is not None and request.status == "pending":
+            if request.status == "pending":
                 self._apply_own_decision(ev.ApprovalResolved(
                     tool_call_id=tool_call_id, approved=False, reason=reason, actor="timeout", run_id=request.run_id,
                 ))

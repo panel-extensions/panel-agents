@@ -392,7 +392,7 @@ class AgentChat(Viewer):
             self._feed._widget.param.watch(self._on_typing, "value_input")
         if not self.readonly:
             self._unsubscribe_denials = self.state.subscribe(self._on_decision)
-            self.state.param.watch(self._on_runs, "runs")
+            self.state.param.watch(self._forget_queue, "generation")
             self._dock_notices()
             self._feed._widget.on_action("stop", self._on_stop)
             self._model_picker = ModelPicker(
@@ -625,11 +625,7 @@ class AgentChat(Viewer):
         # A row cleared through the notices goes the way a dismissed one does.
         self._remove_queued(*(key for key, _ in self._queued if key not in self._notices))
 
-    def _on_runs(self, event):
-        if event.old and not event.new:
-            self._forget_queue()
-
-    def _forget_queue(self):
+    def _forget_queue(self, *_):
         """Drop what waits for the conversation the state was reset from: queued rows, their edit and the pause."""
         self._epoch += 1
         keys = [key for key, _ in self._queued]
@@ -793,6 +789,8 @@ class AgentChat(Viewer):
                 await self._dispatch(text)
             finally:
                 self._dispatching = False
+        # A reset during the send leaves this drain behind; what the new conversation queued meanwhile goes next.
+        self._advance()
 
     def _advance(self):
         if self._dispatching or self._pop_next(peek=True) is None:
@@ -827,8 +825,12 @@ class AgentChat(Viewer):
             _set_text(self._feed._widget, text)
             return
 
+        epoch = self._epoch
+
         async def run():
-            await self.submit(text)
+            # Typed before the conversation was reset, it belongs to the old one.
+            if epoch == self._epoch:
+                await self.submit(text)
 
         pn.state.execute(run)
 

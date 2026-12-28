@@ -83,7 +83,8 @@ def test_untrusted_output_loads_and_runs_nothing(page, name):
 
 def test_titles_descriptions_reasons_and_errors_are_plain_text(page):
     requests = watch(page)
-    state = RunState(flush_interval=0)
+    # Decided on behalf of a user name that is itself the payload, so not by the run's requester.
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ArtifactPublished(artifact_id="notes", value="MARKER", kind="text", title=img("artifact_title") + " Notes", run_id="r"),

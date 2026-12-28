@@ -650,3 +650,74 @@ def test_a_fresh_message_waits_behind_the_queue_being_sent(monkeypatch):
     asyncio.run(held.pop("next")())
 
     assert sent == ["A", "B", "C"] and chat.queued == []
+
+
+def _drawer_chat(monkeypatch, callback, execute=None):
+    import panel as pn
+
+    state = RunState(flush_interval=0)
+    drawer = AgentDrawer(state=state, chat_params={"callback": callback, "add_user_message": False, "queue_while_running": True})
+    monkeypatch.setattr(pn.state, "execute", execute or (lambda fn: asyncio.run(fn())))
+    return drawer, drawer.chat, state
+
+
+def test_a_new_conversation_drops_the_follow_ups_of_a_callback_that_records_no_runs(monkeypatch):
+    sent = []
+    drawer, chat, state = _drawer_chat(monkeypatch, sent.append)
+    state.running = True
+    asyncio.run(chat.submit("A"))
+    asyncio.run(chat.submit("B"))
+    chat.edit_queued(0)
+    state.running = False
+    assert sent == [] and not state.runs
+
+    drawer.new_conversation()
+
+    assert chat.queued == [] and chat.notices.items == []
+    asyncio.run(chat.submit("fresh"))
+    assert sent == ["fresh"]
+
+
+def test_a_message_sent_before_a_new_conversation_is_not_sent_into_it(monkeypatch):
+    from types import SimpleNamespace
+
+    sent, held = [], []
+    drawer, chat, state = _drawer_chat(monkeypatch, sent.append, execute=held.append)
+    chat._on_submit(SimpleNamespace(new="old"))
+    drawer.new_conversation()
+    for fn in held:
+        asyncio.run(fn())
+    assert sent == [] and chat.queued == []
+
+
+def test_the_first_message_of_a_new_conversation_runs_once_after_an_old_send_returns(monkeypatch):
+    sent, tasks = [], []
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def callback(text):
+            sent.append(text)
+            if text == "A":
+                await release.wait()
+
+        drawer, chat, state = _drawer_chat(
+            monkeypatch, callback, execute=lambda fn: tasks.append(asyncio.get_running_loop().create_task(fn())),
+        )
+        state.running = True
+        await chat.submit("A")
+        await chat.submit("B")
+        state.running = False
+        while sent != ["A"]:
+            await asyncio.sleep(0)
+
+        drawer.new_conversation()
+        await chat.submit("fresh")
+        release.set()
+        while not all(task.done() for task in tasks):
+            await asyncio.gather(*tasks)
+        return chat
+
+    chat = asyncio.run(scenario())
+    assert sent == ["A", "fresh"]
+    assert chat.queued == []
