@@ -6,6 +6,7 @@ from panel.util import edit_readonly
 from panel_agents import AgentChat, RunState
 from panel_agents import events as ev
 from panel_agents.components.approval import ApprovalAction, ApprovalCard
+from panel_agents.components.chat import _REASON_PLACEHOLDER
 from panel_agents.components.pending_dock import PendingDock, decision_record
 from panel_agents.components.question import QuestionCard
 
@@ -747,3 +748,114 @@ def test_changing_the_factory_rebuilds_the_docked_card():
     assert isinstance(chat.pending_dock.card, AskerCard)
     chat.approval_factory = None
     assert chat.pending_dock.kinds == ["question"] and chat.pending_dock.current is None
+
+
+def admin_only(state):
+    state._decision_check = lambda request, user, args, approved: None if user == "admin" else "Only admin may decide."
+
+
+def test_a_watcher_changing_the_cards_user_on_clear_does_not_decide_as_that_user():
+    state = make_state()
+    admin_only(state)
+    changed = []
+    chat = AgentChat(
+        state, approval_factory=lambda r, s: ApprovalCard(r, s, extra_actions=[ApprovalAction("Change", on_decided=changed.append)]),
+    )
+    dock = chat.pending_dock
+    dock.user = "bob"
+    ask_approval(state)
+    card, box = dock.card, chat.feed._widget
+    type_text(box, "wrong channel")
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+
+    def escalate(event):
+        if event.new == "":
+            card.user = "admin"
+    box.param.watch(escalate, "value_input")
+    for button in list(dock._buttons.objects):
+        button.clicks += 1
+    request = state.approvals["t1"]
+    assert (request.status, request.user, request.reason) == ("pending", None, None) and changed == []
+    assert box.value_input == "wrong channel"
+
+
+def test_a_watcher_swapping_the_cards_request_on_clear_decides_neither():
+    state, other = make_state(), make_state()
+    ask_approval(other)
+    changed = []
+    chat = AgentChat(state, approval_factory=asker_factory(changed.append))
+    dock = chat.pending_dock
+    dock.user = "alice"
+    ask_approval(state)
+    card, box = dock.card, chat.feed._widget
+    type_text(box, "wrong channel")
+
+    def swap(event):
+        if event.new == "":
+            card.param.update(request=other.approvals["t1"], state=other)
+    box.param.watch(swap, "value_input")
+    dock._buttons.objects[0].clicks += 1
+    assert state.approvals["t1"].status == "pending" and other.approvals["t1"].status == "pending"
+    assert changed == [] and box.value_input == "wrong channel"
+
+
+def ops_only(request, user):
+    return request.args.get("channel") == "#ops"
+
+
+def edit_channel(card, channel):
+    card.editing = True
+    card.form.field("channel").value = channel
+
+
+@pytest.mark.parametrize("decide", ["approve", "action"])
+def test_replacing_the_cards_hook_keeps_the_chats_check_on_edited_arguments(decide):
+    state = make_state()
+    changed = []
+    chat = AgentChat(
+        state, can_approve=ops_only,
+        approval_factory=lambda r, s: ApprovalCard(r, s, extra_actions=[ApprovalAction("Post", approve=True, on_decided=changed.append)]),
+    )
+    dock = chat.pending_dock
+    ask_approval(state)
+    card = dock.card
+    card.can_approve = lambda request, user: True
+    edit_channel(card, "#data")
+    assert dock.permitted
+    if decide == "approve":
+        assert not dock.approve()
+    else:
+        dock._buttons.objects[0].clicks += 1
+    assert state.approvals["t1"].status == "pending" and changed == []
+    assert "not permitted" in card.error
+
+    edit_channel(card, "#ops")
+    assert dock.approve() and state.approvals["t1"].final_args == {"channel": "#ops"}
+
+
+def test_the_cards_live_hook_checks_edited_arguments_too():
+    state = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: ApprovalCard(r, s))
+    ask_approval(state)
+    card = dock.card
+    card.can_approve = ops_only
+    edit_channel(card, "#data")
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_a_card_overriding_permitted_can_narrow_but_not_widen(allowed):
+    class Narrow(ApprovalCard):
+        @property
+        def permitted(self):
+            return allowed and super().permitted
+
+    state = make_state()
+    chat = AgentChat(state, approval_factory=lambda r, s: Narrow(r, s))
+    dock = chat.pending_dock
+    ask_approval(state)
+    assert dock.permitted is allowed and dock._footer.visible is allowed
+    assert dock.deciding == ("t1" if allowed else None)
+    assert (chat.feed._widget.placeholder == _REASON_PLACEHOLDER) is allowed
+    assert dock.approve() is allowed
+    assert state.approvals["t1"].status == ("approved" if allowed else "pending")

@@ -268,11 +268,13 @@ def approval_card(request, state):
 
 
 chat = AgentChat(runner=runner, approval_factory=approval_card)
+
+pn.ui.Column(chat, channel_picker).servable()
 ```
 
 The dock embeds the card and hides its reason field and buttons; Deny, Approve and each extra action sit in the dock's footer and decide with the reason typed in the input. An `ApprovalAction` approves or denies exactly as those do, and calls `on_decided` with the request only once the decision went through.
 
-The card can narrow who decides but not widen it. The dock decides as its own `user` (the session's user by default), only the request it shows and only on its own `RunState`; the card's `can_approve` and the chat's must both allow that user, and the runner's policy still checks the decision in `RunState.resolve_approval`. A refused user sees the card without the footer. The factory must return an `ApprovalCard` for the request and state it is given, with `user` unset or equal to the dock's and its own buttons hidden; anything else, a wrapped card or a Markdown pane say, is never mounted, and the dock says the call cannot be decided there. An app whose approvals are not `ApprovalCard`s keeps them in the tool calls with `dock_pending=False`. No key decides an approval: Enter and the digit shortcuts only answer questions.
+The card can narrow who decides but not widen it. The dock decides as its own `user` (the session's user by default), only the request it shows and only on its own `RunState`, and resolves it itself rather than through the card. The card's `can_approve`, the chat's and a card's override of `permitted` must each allow that user, for the call as asked and as edited, and the runner's policy still checks the decision in `RunState.resolve_approval`. If the card, its request or the user changes between the click and the decision, nothing is decided. A refused user sees the card without the footer. The factory must return an `ApprovalCard` for the request and state it is given, with `user` unset or equal to the dock's and its own buttons hidden; anything else, a wrapped card or a Markdown pane say, is never mounted, and the dock says the call cannot be decided there. An app whose approvals are not `ApprovalCard`s keeps them in the tool calls with `dock_pending=False`. No key decides an approval: Enter and the digit shortcuts only answer questions.
 
 The `preview` is the app's own content and is shown as it is. Keep decision controls out of it, since only the dock's footer applies the dock's checks, and render the call's arguments, which the model chose, as untrusted text as above.
 

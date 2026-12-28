@@ -268,6 +268,22 @@ class ApprovalAction:
         )
 
 
+def _hook_allows(hook: Callable | None, request: ApprovalRequest, user: str | None, args: dict[str, Any] | None = None) -> bool:
+    """Whether the ``can_approve`` hook lets ``user`` decide ``request``, as edited to ``args`` if given."""
+    if hook is None:
+        return True
+    if args is not None and args is not request.args:
+        request = ApprovalRequest(
+            tool_call_id=request.tool_call_id, tool_name=request.tool_name, args=dict(args),
+            schema=request.schema, description=request.description, run_id=request.run_id,
+            labels=request.labels,
+        )
+    try:
+        return bool(hook(request, user))
+    except Exception:
+        return False
+
+
 class ApprovalCard(Viewer):
     """
     Review card for a single tool call awaiting human approval.
@@ -496,18 +512,7 @@ class ApprovalCard(Viewer):
         if args is not request.args and check is not None and check(request, self.current_user, args, True):
             # The runner validates edits with the tool's own validator before the policy sees them.
             return False
-        if self.can_approve is None:
-            return True
-        if args is not request.args:
-            request = ApprovalRequest(
-                tool_call_id=request.tool_call_id, tool_name=request.tool_name, args=dict(args),
-                schema=request.schema, description=request.description, run_id=request.run_id,
-                labels=request.labels,
-            )
-        try:
-            return bool(self.can_approve(request, self.current_user))
-        except Exception:
-            return False
+        return _hook_allows(self.can_approve, request, self.current_user, args)
 
     @property
     def is_edited(self) -> bool:

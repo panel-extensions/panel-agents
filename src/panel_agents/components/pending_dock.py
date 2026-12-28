@@ -10,6 +10,7 @@ recording the decision once made, see ``decision_record``.
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import logging
 from dataclasses import dataclass
@@ -21,10 +22,10 @@ from panel.custom import JSComponent
 from panel.util import edit_readonly
 from panel.viewable import Viewer
 
-from .._labels import Labels, approval_labels
+from .._labels import Labels, _is_default, _lower, approval_labels
 from ..security import _escape_markdown, _plain_typography
 from ..state import ApprovalRequest, QuestionRequest, RunState, _session_user
-from .approval import ApprovalAction, ApprovalCard
+from .approval import ApprovalAction, ApprovalCard, _hook_allows
 from .question import QuestionCard
 from .tool_call import resolve_label
 
@@ -359,40 +360,97 @@ class PendingDock(Viewer):
     def _permits(self, request: _Pending, card: Any) -> bool:
         if isinstance(request, QuestionRequest):
             return card.permitted
-        # ApprovalCard's own check, which a subclass overriding ``permitted`` cannot skip, and the dock's hook on its
-        # own, which a card replacing its ``can_approve`` cannot drop.
-        if request.status != "pending" or not self._drives(request, card) or not ApprovalCard.permitted.fget(card):
+        if request.status != "pending" or not self._drives(request, card):
             return False
-        if self.can_approve is None:
-            return True
+        # ApprovalCard's own check, which an override can narrow but not widen, and the dock's hook on its own, which a
+        # card replacing its ``can_approve`` cannot drop.
         try:
-            return bool(self.can_approve(request, self.current_user))
+            if not (ApprovalCard.permitted.fget(card) and card.permitted):
+                return False
         except Exception:
             return False
+        return _hook_allows(self.can_approve, request, self.current_user)
+
+    def _showing(self, request: ApprovalRequest) -> bool:
+        return (
+            self.current is request and self._shown is request and request.status == "pending"
+            and self.state.approvals.get(request.tool_call_id) is request
+        )
+
+    def _still(self, request: ApprovalRequest, card: Any, state: RunState, user: str | None) -> bool:
+        """Whether the dock still shows ``request`` through ``card`` on ``state``, deciding as ``user``."""
+        key = request.tool_call_id
+        return (
+            self._showing(request) and self.state is state and self.current_user == user
+            and self._cards.get(key) is card and self._owners.get(key) is request and self._drives(request, card)
+        )
 
     def _decide(self, request: ApprovalRequest, approved: bool, action: ApprovalAction | None = None) -> bool:
         # Controls belong to one request object: a late click must not decide another shown now, even under the same id.
-        current = self.current
-        if (current is None or current is not request or self._shown is not request or current.status != "pending"
-                or self.state.approvals.get(request.tool_call_id) is not request):
+        if not self._showing(request):
             self._show_error("That request was already decided or is no longer shown.")
             return False
-        card = self._card_for(current)
-        if not self._permits(current, card) or (action is not None and action not in card.extra_actions):
+        card = self._card_for(request)
+        if not self._permits(request, card) or (action is not None and action not in card.extra_actions):
             return False
         self._show_error("")
+        state, user = self.state, self.current_user
+        if action is not None:
+            approved = action.approve
         widget = self.reason_input
         reason = self._reason()
         # Cleared first: deciding moves on to the next item, whose own reason the box may then hold.
         if widget is not None:
             _set_input(widget, "")
-        # ApprovalCard's own resolution, so a subclass cannot decide something else in its place.
-        done = ApprovalCard._resolve(card, action.approve if action is not None else approved, reason)
+        done = False
+        try:
+            done = self._resolve(request, card, state, user, approved, reason)
+        finally:
+            if not done and widget is not None and not self._reason():
+                _set_input(widget, reason)
         if done and action is not None:
             action._notify(request)
-        if not done and widget is not None and not self._reason():
-            _set_input(widget, reason)
         return done
+
+    def _resolve(self, request: ApprovalRequest, card: ApprovalCard, state: RunState, user: str | None, approved: bool, reason: str) -> bool:
+        """
+        Decide ``request`` on ``state`` as ``user``, captured at the click. The dock resolves it itself rather than
+        through the card, since watchers and app hooks running in between may change the card, its user or its request.
+        """
+        changed = "That request changed before it was decided, so nothing was decided."
+        if not self._still(request, card, state, user) or not self._permits(request, card):
+            self._show_error(changed)
+            return False
+        labels = card.resolved_labels
+        edited = approved and card.is_edited
+        mode = card.require_reason
+        if (mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and edited)) and not reason:
+            card.error = "A reason is required for this decision."
+            return False
+        if approved and card.editing and card.form is not None and card.form.validate():
+            card.error = "Fix the highlighted arguments before approving." if _is_default(labels, "approve") else "Fix the highlighted arguments first."
+            return False
+        args = copy.deepcopy(card.edited_args if edited else request.args) if approved else None
+        if edited and not self._allows_edit(request, card, state, user, args):
+            card.error = f"You are not permitted to {_lower(labels['approve'])} the call with these arguments."
+            return False
+        if not self._still(request, card, state, user):
+            self._show_error(changed)
+            return False
+        card.error = ""
+        try:
+            state.resolve_approval(request.tool_call_id, approved, args=args, reason=reason or None, user=user)
+        except (PermissionError, ValueError) as e:
+            card.error = str(e)
+            return False
+        return request.status != "pending"
+
+    def _allows_edit(self, request: ApprovalRequest, card: ApprovalCard, state: RunState, user: str | None, args: dict[str, Any]) -> bool:
+        """Whether the runner, the dock's hook and the card's live hook each allow approving ``request`` with ``args``."""
+        check = getattr(state, "_decision_check", None)
+        if check is not None and check(request, user, args, True):
+            return False
+        return _hook_allows(self.can_approve, request, user, args) and _hook_allows(card.can_approve, request, user, args)
 
     def _reason(self) -> str:
         widget = self.reason_input
