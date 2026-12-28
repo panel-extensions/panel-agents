@@ -33,6 +33,11 @@ def type_text(widget, text):
         widget.value_input = text
 
 
+def press(dock, token=None, **data):
+    """A key message from the browser, typed at the item shown unless ``token`` names another."""
+    dock._on_key(type("Msg", (), {"data": {**data, "token": dock._keys.token if token is None else token}})())
+
+
 def test_dock_shows_the_oldest_item_first_and_steps_through_the_rest():
     state = make_state()
     dock = PendingDock(state)
@@ -491,7 +496,7 @@ def test_the_composer_is_the_other_answer_and_enter_moves_on():
     ask.step(-1)
     assert box.value_input == "2021 only"
     ask.step(1)
-    dock._on_key(type("Msg", (), {"data": {"key": "enter", "text": None}})())
+    press(dock, key="enter", text=None)
     request = state.questions["q2"]
     assert request.answer_for("Years") == ["2021 only"] and request.answer_for("Region") == ["EU"]
     assert dock.answering is None and box.value_input == "draft"
@@ -501,10 +506,9 @@ def test_keys_pick_options_and_approve():
     state = make_state()
     ask_approval(state)
     dock = PendingDock(state)
-    msg = lambda **data: type("Msg", (), {"data": data})()  # noqa: E731
     assert dock._keys.mode == "approval"
-    dock._on_key(msg(key="pick", number=1))
-    dock._on_key(msg(key="approve"))
+    press(dock, key="pick", number=1)
+    press(dock, key="approve")
     assert state.approvals["t1"].status == "approved"
     ask_question(state)
     assert dock._keys.mode == ""
@@ -666,3 +670,77 @@ def test_a_denial_holds_the_queue_past_the_end_of_the_run(monkeypatch):
     state.resolve_approval("t1", False)
     state.apply(ev.RunFinished(run_id="r"))
     assert sent == [] and chat.paused and chat.queued == ["follow-up"]
+
+
+def test_a_key_typed_at_one_request_never_decides_the_next():
+    state = make_state()
+    ask_approval(state, "a", timestamp=1.0)
+    ask_approval(state, "b", timestamp=2.0)
+    dock = PendingDock(state)
+    typed_at_a = dock._keys.token
+
+    press(dock, key="approve")
+    press(dock, token=typed_at_a, key="approve")
+    assert state.approvals["a"].status == "approved" and state.approvals["b"].status == "pending"
+
+    ask_approval(state, "c", timestamp=3.0)
+    typed_at_b = dock._keys.token
+    state.resolve_approval("b", False)
+    press(dock, token=typed_at_b, key="approve")
+    assert state.approvals["c"].status == "pending"
+
+
+def test_a_question_step_gets_its_own_key_token():
+    state = make_state()
+    two = [
+        {"header": "Years", "question": "Which years?", "options": [{"label": "2022"}, {"label": "2023"}]},
+        {"header": "Region", "question": "Which region?", "options": [{"label": "EU"}, {"label": "US"}]},
+    ]
+    state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=two, run_id="r"))
+    dock = PendingDock(state, reason_input=AgentChat(state=state, dock_pending=False).feed._widget)
+    first = dock._keys.token
+    press(dock, key="pick", number=1)
+    assert dock.card.question_index == 1 and dock._keys.token != first
+    press(dock, token=first, key="pick", number=2)
+    assert dock.card.answers[1] is None
+
+
+@pytest.mark.parametrize(("options", "expected"), [([], 0), ([{"label": "a"}, {"label": "b"}], 2)])
+def test_digits_are_shortcuts_only_for_the_options_shown(options, expected):
+    state = make_state()
+    questions = [{"header": "Year", "question": "What year?", "options": options}]
+    state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=questions, run_id="r"))
+    chat = AgentChat(state=state)
+    assert chat.pending_dock._keys.options == expected
+
+
+def test_a_request_id_still_pending_is_not_asked_again():
+    state = make_state()
+    ask_approval(state, "a")
+    original = state.approvals["a"]
+    dock = PendingDock(state)
+    state.apply(ev.ApprovalRequested(tool_call_id="a", tool_name="delete", args={}, run_id="r", timestamp=5.0))
+
+    assert state.approvals["a"] is original and dock.current is original
+    assert sum(isinstance(e, ev.ApprovalRequested) for e in state.events) == 1
+
+
+def test_a_permission_refresh_keeps_the_typed_answer_and_its_form_in_step():
+    state = make_state()
+    questions = [{"header": "Year", "question": "What year?", "options": []}]
+    state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=questions, run_id="r"))
+    chat = AgentChat(state=state)
+    box = chat.feed._widget
+    type_text(box, "2026")
+    assert chat.pending_dock.card.answers == [{"header": "Year", "custom_answer": "2026"}]
+
+    chat.can_answer = lambda request, user: True
+
+    assert box.value_input == "2026"
+    assert chat.pending_dock.card.answers == [{"header": "Year", "custom_answer": "2026"}]
+    assert not chat.pending_dock.card._send.disabled
+
+    chat.can_answer = lambda request, user: False
+    assert chat.pending_dock.answering is None
+    chat.can_answer = None
+    assert box.value_input == "" and chat.pending_dock.card.answers == [None]

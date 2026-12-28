@@ -5,6 +5,7 @@ Chat view of a RunState timeline: messages, thinking and tool calls.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import inspect
 import json
 import re
@@ -371,10 +372,13 @@ class AgentChat(Viewer):
         # Stop, or denying a call, holds the follow-ups until the person sends them on.
         self._paused = False
         self._dispatching = False
+        # Bumped when the state is reset: a drain started in the conversation before sends nothing more.
+        self._epoch = 0
         # The input's text belongs to the ordinary draft or to the docked approval being decided.
         self._draft: str | None = None
         self._reasons: dict[str, str] = {}
         self._reason_for: str | None = None
+        self._reason_card: Any = None
         self._notices.param.watch(self._drop_cleared_queued, "items")
         self._dock: PendingDock | None = None
         if not self.readonly and self.dock_pending:
@@ -388,6 +392,7 @@ class AgentChat(Viewer):
             self._feed._widget.param.watch(self._on_typing, "value_input")
         if not self.readonly:
             self._unsubscribe_denials = self.state.subscribe(self._on_decision)
+            self.state.param.watch(self._on_runs, "runs")
             self._dock_notices()
             self._feed._widget.on_action("stop", self._on_stop)
             self._model_picker = ModelPicker(
@@ -580,11 +585,17 @@ class AgentChat(Viewer):
 
     def _swap_input(self):
         """Keep the ordinary draft, each approval's reason and the typed answer apart as the input changes hands."""
-        key = None
+        key = card = None
         if self._dock is not None:
             key = self._dock.deciding or self._dock.answering
+            card = self._dock.card if key is not None else None
         if key == self._reason_for:
+            # The same question with a rebuilt card: the box follows the card's typed answer.
+            if key is not None and card is not self._reason_card and key == self._dock.answering:
+                _set_text(self._feed._widget, self._dock.typed)
+            self._reason_card = card
             return
+        self._reason_card = card
         widget = self._feed._widget
         text = widget.value_input or ""
         if self._reason_for is None:
@@ -611,11 +622,26 @@ class AgentChat(Viewer):
             self._pause()
 
     def _drop_cleared_queued(self, *_):
-        kept = [(key, text) for key, text in self._queued if key in self._notices]
-        if len(kept) != len(self._queued):
-            self._queued = kept
-            if self._editing not in {key for key, _ in kept}:
-                self._editing = None
+        # A row cleared through the notices goes the way a dismissed one does.
+        self._remove_queued(*(key for key, _ in self._queued if key not in self._notices))
+
+    def _on_runs(self, event):
+        if event.old and not event.new:
+            self._forget_queue()
+
+    def _forget_queue(self):
+        """Drop what waits for the conversation the state was reset from: queued rows, their edit and the pause."""
+        self._epoch += 1
+        keys = [key for key, _ in self._queued]
+        editing = self._editing is not None
+        self._queued, self._editing, self._paused = [], None, False
+        if editing:
+            if self._owned():
+                self._draft = None
+            else:
+                _set_text(self._feed._widget, "")
+        for key in keys:
+            self._notices.clear(key)
 
     def _queue(self, text: str):
         if self._editing is not None and any(key == self._editing for key, _ in self._queued):
@@ -751,11 +777,17 @@ class AgentChat(Viewer):
         if self.state.running:
             self._queue(text)
             return
+        if self._dispatching or (self._queued and not self._paused):
+            # Behind what is already waiting or being sent, e.g. while a callback that sets no run is still busy.
+            self._queue(text)
+            await self._run_next()
+            return
         await self._dispatch(text)
 
-    async def _run_next(self):
+    async def _run_next(self, epoch: int | None = None):
         # One at a time: a callback that never starts a run still sends the next once it returns.
-        while not self._dispatching and (text := self._pop_next()) is not None:
+        epoch = self._epoch if epoch is None else epoch
+        while not self._dispatching and epoch == self._epoch and (text := self._pop_next()) is not None:
             self._dispatching = True
             try:
                 await self._dispatch(text)
@@ -765,7 +797,7 @@ class AgentChat(Viewer):
     def _advance(self):
         if self._dispatching or self._pop_next(peek=True) is None:
             return
-        pn.state.execute(self._run_next)
+        pn.state.execute(functools.partial(self._run_next, self._epoch))
 
     async def _dispatch(self, text: str):
         if self.runner is not None:

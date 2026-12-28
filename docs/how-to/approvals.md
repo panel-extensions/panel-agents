@@ -23,7 +23,7 @@ policy = ApprovalPolicy([
 
 - A string is a rule requiring approval for every call to that tool. Tool names may be glob patterns.
 - `when` is a predicate on the call arguments, as the tool will receive them, with defaults filled in. The rule only applies when it returns True. A predicate that raises counts as True, so a mistake asks for approval instead of skipping it.
-- `approvers` limits who may decide: a collection of user names, or a callable `(request, user) -> bool`, for example to check a role. `user` is None when the app has no authentication, so a callable should handle that, for example `lambda request, user: user is not None and user.endswith("@example.com")`. A callable that raises denies. Leaving `approvers` out lets anyone decide.
+- `approvers` limits who may decide: a collection of user names, or a callable `(request, user) -> bool`, for example to check a role. `user` is None when the app has no authentication, so a callable should handle that, for example `lambda request, user: user is not None and user.endswith("@example.com")`. A callable that raises denies. `approvers` narrows who may decide on top of the requester rule below; leaving it out adds no restriction.
 
 ## Apply it to an agent
 
@@ -45,7 +45,22 @@ from panel_agents import ApprovalQueue
 queue = ApprovalQueue(runner.state, can_approve=policy.can_approve, require_reason="deny")
 ```
 
-Requests that no rule matches, such as those from a tool that raises `ApprovalRequired` itself, can be decided by anyone.
+## Who decides
+
+By default only the person who asked for the run decides what it waits on (`RunState.decided_by = "requester"`), whether or not a rule matches the call, including calls from a tool that raises `ApprovalRequired` itself. Everyone else sees the request read-only with "Waiting for …", and `RunState.resolve_approval` raises `PermissionError` for them. A run nobody signed in for is decided only by an anonymous user from the browser session that started it.
+
+Where someone other than the requester decides, for example admins named in `approvers` approving the calls of other people's runs, or app code deciding on the requester's behalf, delegate the decision to the policy:
+
+```python
+from panel_agents import RunState
+
+state = RunState(decided_by="anyone")
+runner = AgentRunner(agent, state, approval_policy=ApprovalPolicy([
+    ApprovalRule("publish_dashboard", approvers={"alice", "bob"}),
+]))
+```
+
+With `decided_by="anyone"` the rules' `approvers` and the `can_approve` hook alone decide who may approve, and a request that no rule matches can be decided by anyone.
 
 ## Action labels
 

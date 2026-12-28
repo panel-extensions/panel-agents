@@ -354,7 +354,7 @@ class HistoryRecorder(Recorder):
         self._started: dict[str, RunStarted] = {
             run.run_id: RunStarted(
                 run_id=run.run_id, thread_id=run.thread_id, parent_run_id=run.parent_run_id,
-                agent_name=run.agent_name, input=run.input, user=run.user, timestamp=run.started_at or 0.0,
+                agent_name=run.agent_name, input=run.input, user=run.user, session_id=run.session_id, timestamp=run.started_at or 0.0,
             )
             for run in state.runs.values() if run.status == "running"
         }

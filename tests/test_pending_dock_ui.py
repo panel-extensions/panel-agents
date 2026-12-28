@@ -179,3 +179,40 @@ def test_keys_answer_questions_and_decide_approvals_on_a_phone(page, dark):
     wait_until(lambda: state.approvals["t1"].status == "approved", page)
     assert state.approvals["t1"].reason == "looks fine"
     expect(textarea).to_have_value("my draft")
+
+
+def test_a_held_shortcut_approves_only_the_request_it_was_pressed_at(page):
+    chat, state = _chat(page)
+    _ask(state, "t1", 1.0)
+    _ask(state, "t2", 2.0)
+    textarea = page.locator("textarea").first
+    expect(page.locator(".pending-dock")).to_contain_text("1 of 2")
+
+    textarea.click()
+    page.keyboard.down("Control")
+    page.keyboard.down("Enter")
+    page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    page.keyboard.up("Control")
+    wait_until(lambda: state.approvals["t1"].status == "approved", page)
+    # A later round trip: anything the held key sent has arrived by the time this text does.
+    textarea.press_sequentially("ok")
+    wait_until(lambda: chat.feed._widget.value_input == "ok", page)
+    assert state.approvals["t2"].status == "pending"
+
+
+def test_digits_type_into_a_question_without_options(page):
+    chat, state = _chat(page, width=350, height=760)
+    state.apply(ev.RunStarted(run_id="r"))
+    questions = [{"header": "Year", "question": "What year?", "options": []}]
+    state.apply(ev.ToolCallStart(tool_call_id="q1", tool_name="ask_user_question", run_id="r"))
+    state.apply(ev.QuestionAsked(tool_call_id="q1", tool_name="ask_user_question", questions=questions, run_id="r", timestamp=1.0))
+    textarea = page.locator("textarea").first
+    expect(page.locator(".pending-dock")).to_contain_text("What year?")
+
+    textarea.click()
+    textarea.press_sequentially("2026")
+    expect(textarea).to_have_value("2026")
+    textarea.press("Enter")
+    wait_until(lambda: state.questions["q1"].status == "answered", page)
+    assert state.questions["q1"].answer_for("Year") == ["2026"]

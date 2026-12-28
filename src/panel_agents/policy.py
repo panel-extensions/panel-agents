@@ -164,7 +164,9 @@ class ApprovalPolicy:
 
     def timeout_for(self, tool_name: str, args: dict[str, Any] | None = None) -> float | None:
         """Seconds a call waits for a decision before it is denied, or None to wait indefinitely."""
-        rule = self.rule_for(tool_name, args)
+        return self._timeout(self.rule_for(tool_name, args))
+
+    def _timeout(self, rule: ApprovalRule | None) -> float | None:
         return rule.timeout if rule is not None and rule.timeout is not None else self.timeout
 
     def rule_for(self, tool_name: str, args: dict[str, Any] | None = None) -> ApprovalRule | None:
@@ -189,7 +191,13 @@ class ApprovalPolicy:
         conversation ``scope`` (``RunState.chat_grants``); a call needs no
         approval when its ``grant_key`` is among them.
         """
-        rule, clean = self._first(tool_name, args)
+        return self._requires(self._first(tool_name, args), tool_name, grants, scope, tool_def)
+
+    def _requires(
+        self, match: tuple[ApprovalRule | None, bool], tool_name: str, grants: Collection[str], scope: str | None,
+        tool_def: Any,
+    ) -> bool:
+        rule, clean = match
         if rule is None:
             return False
         key = self._grant_key(rule, clean, tool_name, scope, tool_def)

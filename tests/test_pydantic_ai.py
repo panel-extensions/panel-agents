@@ -737,11 +737,15 @@ if __name__ == "__main__":
     asyncio.run(main())
 
 
+# The app's own mark on the tools it trusts: an object no other toolset or MCP server can name.
+_TRUSTED = object()
+
+
 def _own_tools(name, tool_def):
-    return tool_def is not None and tool_def.kind == "function"
+    return tool_def is not None and (tool_def.metadata or {}).get("panel_agents_grant") is _TRUSTED
 
 
-def posting_agent():
+def posting_agent(trusted=True):
     def model(messages, info):
         returns = tool_returns(messages)
         n = sum(1 for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart))
@@ -751,7 +755,7 @@ def posting_agent():
 
     agent = Agent(streaming(model))
 
-    @agent.tool_plain
+    @agent.tool_plain(metadata={"panel_agents_grant": _TRUSTED} if trusted else {"panel_agents_grant": True})
     def post(channel: str) -> str:
         """Post to a channel."""
         return f"posted to {channel}"
@@ -759,11 +763,16 @@ def posting_agent():
     return agent
 
 
-@pytest.mark.parametrize("allow_for_chat", [True, False])
-async def test_approving_for_the_chat_lets_later_calls_run_without_asking(allow_for_chat):
+@pytest.mark.parametrize(("allow_for_chat", "trusted"), [(True, True), (False, True), (True, False)])
+async def test_approving_for_the_chat_lets_later_calls_run_without_asking(allow_for_chat, trusted):
     policy = ApprovalPolicy([ApprovalRule("post", allow_for_chat=allow_for_chat)], grantable=_own_tools)
-    runner = make_runner(posting_agent(), approval_policy=policy)
-    resolve_on_request(runner.state, approved=True, for_chat=allow_for_chat)
+    runner = make_runner(posting_agent(trusted), approval_policy=policy)
+    # The same tool name from a source the app did not mark is never offered for the chat.
+    allow_for_chat = allow_for_chat and trusted
+    if allow_for_chat:
+        resolve_on_request(runner.state, approved=True, for_chat=True)
+    else:
+        resolve_on_request(runner.state, approved=True)
 
     assert await runner.run("Post it") == "Tool said: posted to #ops"
     assert await runner.run("Post again") == "Tool said: posted to #ops"
@@ -870,6 +879,8 @@ def test_a_grant_is_rechecked_against_the_live_policy_and_conversation():
     state.apply(ev.RunStarted(run_id="r"))
 
     def ask(tool_call_id):
+        # As the runner's own check records the call's match before asking.
+        runner._matches[tool_call_id] = policy._first("post", {"channel": "#ops"})
         grant = policy.grant_key("post", {"channel": "#ops"}, runner._conversation)
         state.apply(ev.ApprovalRequested(tool_call_id=tool_call_id, tool_name="post", args={"channel": "#ops"}, run_id="r", grant=grant))
 
@@ -889,3 +900,135 @@ def test_a_grant_is_rechecked_against_the_live_policy_and_conversation():
     ask("t3")
     state.resolve_approval("t3", True, for_chat=True)
     assert state.chat_grants == [state.approvals["t3"].grant]
+
+
+async def test_refused_decisions_are_not_recorded_so_replay_matches_the_live_state(monkeypatch, tmp_path):
+    import panel as pn
+
+    monkeypatch.setattr(type(pn.state), "user", property(lambda self: "alice"))
+    state = RunState(flush_interval=0)
+    policy = ApprovalPolicy([ApprovalRule("post", allow_for_chat=True)], grantable=_own_tools)
+    runner = make_runner(posting_agent(), state=state, approval_policy=policy)
+    path = tmp_path / "run.jsonl"
+    Recorder(state, path=path)
+
+    def callback(event):
+        if isinstance(event, ev.ApprovalRequested):
+            def decide():
+                state.apply(ev.ApprovalResolved(tool_call_id=event.tool_call_id, approved=True, for_chat=True, user="bob", run_id=event.run_id))
+                state.apply(ev.ApprovalResolved(tool_call_id=event.tool_call_id, approved=False, user="alice", run_id=event.run_id))
+            asyncio.get_running_loop().call_soon(decide)
+
+    state.subscribe(callback)
+    await runner.run("Post it")
+    live = state.approvals["call-1"]
+    assert (live.status, live.user, state.chat_grants) == ("denied", "alice", [])
+    for replayed in (RunState.from_events(state.events), load_state(path=path)):
+        request = replayed.approvals["call-1"]
+        assert (request.status, request.user, replayed.chat_grants) == ("denied", "alice", [])
+
+
+def test_replay_accepts_decisions_made_under_a_delegated_policy():
+    runner = make_runner(posting_agent(), state=RunState(flush_interval=0, decided_by="anyone"))
+    state = runner.state
+    state.apply(ev.RunStarted(run_id="r", user="alice"))
+    state.apply(ev.ApprovalRequested(tool_call_id="t", tool_name="post", args={}, run_id="r"))
+    state.resolve_approval("t", True, user="admin")
+
+    replayed = RunState.from_events(state.events)
+    assert (replayed.approvals["t"].status, replayed.approvals["t"].user) == ("approved", "admin")
+
+
+def test_only_the_runners_own_event_skips_the_checks():
+    runner = make_runner(posting_agent(), state=RunState(flush_interval=0))
+    state = runner.state
+    state.apply(ev.RunStarted(run_id="r", user="alice"))
+    for tool_call_id in ("t1", "t2", "t3"):
+        state.apply(ev.ApprovalRequested(tool_call_id=tool_call_id, tool_name="post", args={}, run_id="r"))
+
+    def meanwhile(event):
+        if isinstance(event, ev.ApprovalResolved) and event.tool_call_id == "t1":
+            state.apply(ev.ApprovalResolved(tool_call_id="t2", approved=True, user="bob", run_id="r"))
+
+    state.subscribe(meanwhile)
+    state._apply_trusted(ev.ApprovalResolved(tool_call_id="t1", approved=False, actor="timeout", run_id="r"))
+    assert state.approvals["t1"].status == "denied" and state.approvals["t2"].status == "pending"
+
+    state.apply(ev.ApprovalResolved(tool_call_id="t3", approved=True, user="alice", run_id="old"))
+    assert state.approvals["t3"].status == "pending"
+
+
+def test_a_question_the_run_answers_itself_cannot_be_cancelled_directly():
+    runner = make_runner(posting_agent(), state=RunState(flush_interval=0))
+    state = runner.state
+    state.apply(ev.RunStarted(run_id="r"))
+    questions = [{"header": "A", "question": "A?", "options": [{"label": "x"}]}]
+    state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=questions, run_id="r", answerable=False))
+    state.apply(ev.QuestionAnswered(tool_call_id="q", cancelled=True, run_id="r"))
+    assert state.questions["q"].status == "pending"
+
+
+def test_anonymous_runs_are_decided_from_their_own_session(monkeypatch):
+    import panel_agents.state as state_module
+
+    runner = make_runner(posting_agent(), state=RunState(flush_interval=0))
+    state = runner.state
+    state.apply(ev.RunStarted(run_id="r", session_id="s1"))
+    state.apply(ev.ApprovalRequested(tool_call_id="t", tool_name="post", args={}, run_id="r"))
+
+    monkeypatch.setattr(state_module, "_session_id", lambda: "s2")
+    with pytest.raises(PermissionError):
+        state.resolve_approval("t", True)
+    state.apply(ev.ApprovalResolved(tool_call_id="t", approved=True, run_id="r"))
+    assert state.approvals["t"].status == "pending"
+
+    monkeypatch.setattr(state_module, "_session_id", lambda: "s1")
+    state.resolve_approval("t", True)
+    assert state.approvals["t"].status == "approved"
+
+
+async def test_replacing_the_history_ends_what_was_approved_for_the_chat():
+    policy = ApprovalPolicy([ApprovalRule("post", allow_for_chat=True)], grantable=_own_tools)
+    runner = make_runner(posting_agent(), approval_policy=policy)
+    unsubscribe = resolve_on_request(runner.state, approved=True, for_chat=True)
+    await runner.run("Post it")
+    unsubscribe()
+    assert len(runner.state.chat_grants) == 1
+
+    runner.messages = []
+    resolve_on_request(runner.state, approved=True)
+    await runner.run("Post it")
+
+    assert len(of_type(runner.state, ev.ApprovalRequested)) == 2
+    assert runner.state.chat_grants == [] and RunState.from_events(runner.state.events).chat_grants == []
+
+
+async def test_a_predicate_failing_once_is_never_granted_for_the_chat():
+    calls = []
+
+    def flaky(args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise RuntimeError("not yet")
+        return True
+
+    policy = ApprovalPolicy([ApprovalRule("post", when=flaky, allow_for_chat=True)], grantable=_own_tools)
+    runner = make_runner(posting_agent(), approval_policy=policy)
+    refused = []
+
+    def callback(event):
+        if isinstance(event, ev.ApprovalRequested):
+            def decide():
+                try:
+                    runner.state.resolve_approval(event.tool_call_id, True, for_chat=True)
+                except ValueError:
+                    refused.append(event.tool_call_id)
+                    runner.state.resolve_approval(event.tool_call_id, True)
+            asyncio.get_running_loop().call_soon(decide)
+
+    runner.state.subscribe(callback)
+    await runner.run("Post it")
+    assert refused == ["call-1"] and runner.state.approvals["call-1"].grant is None
+
+    await runner.run("Post again")
+    assert len(of_type(runner.state, ev.ApprovalRequested)) == 2

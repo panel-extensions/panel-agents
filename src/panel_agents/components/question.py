@@ -110,7 +110,7 @@ class _Field:
         selected = list(value) if isinstance(value, list) else ([value] if value else [])
         return {"header": self.header, "selected": selected} if selected else None
 
-    def view(self, numbered: bool, numbered_options: bool = False) -> pmui.Column:
+    def view(self, numbered: bool, numbered_options: bool = False) -> pn.ui.Column:
         items = []
         if numbered and self.header:
             items.append(_plain_typography(self.header, variant="overline", color="text.secondary", margin=(0, 4)))

@@ -58,6 +58,8 @@ class RunStarted(Event):
     input: Any = None
     user: str | None = None
     """Who asked for the run, when the app knows."""
+    session_id: str | None = None
+    """The browser session that asked for the run, when known."""
     conversation_id: str | None = None
     """The conversation the run continues; approvals for the chat end when it changes."""
 

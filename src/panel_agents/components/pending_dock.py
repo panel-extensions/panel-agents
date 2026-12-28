@@ -33,8 +33,9 @@ _ALLOW_FOR_CHAT = "Allow for this chat"
 
 _KEYS_ESM = """
 // The dock's shortcuts, taken before the composer sees the key and only for keys typed in the dock's composer or
-// with nothing focused: Escape focuses Deny and Cmd/Ctrl+Enter approves; for questions 1-9 pick an option (unless
-// the box holds a typed answer) and Enter moves on or sends.
+// with nothing focused: Escape focuses Deny and Cmd/Ctrl+Enter approves; for questions 1-9 pick one of the options
+// shown (unless the box holds a typed answer) and Enter moves on or sends. Every message names the item and step it
+// was typed at, and held keys repeat nothing, so one keystroke never decides the item shown after it.
 const scopeOf = (el) => {
   let node = el, dock = null
   while (node) {
@@ -62,7 +63,7 @@ export function render({ model, el }) {
   const take = (e, msg) => {
     e.preventDefault()
     e.stopPropagation()
-    if (msg) model.send_msg(msg)
+    if (msg && !e.repeat) model.send_msg({ ...msg, token: model.token })
   }
   const onKeydown = (e) => {
     const mode = model.mode
@@ -86,7 +87,7 @@ export function render({ model, el }) {
     const typing = isText(target)
     if (e.key === "Enter" && plain && !e.shiftKey && (typing || idle)) {
       take(e, { key: "enter", text: typing ? target.value : null })
-    } else if (/^[1-9]$/.test(e.key) && plain && !(typing && target.value)) {
+    } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= model.options && plain && !(typing && target.value)) {
       take(e, { key: "pick", number: Number(e.key) })
     }
   }
@@ -100,6 +101,10 @@ class PendingDockKeys(JSComponent):
     """The keyboard shortcuts of a ``PendingDock``, sent to it as messages."""
 
     mode = param.Selector(default="", objects=["", "approval", "question"])
+
+    token = param.String(default="", doc="Names the item and question step shown; keys typed at another are ignored.")
+
+    options = param.Integer(default=0, doc="How many options the question shown has, which 1-9 pick from.")
 
     _esm = _KEYS_ESM
 
@@ -273,6 +278,9 @@ class PendingDock(Viewer):
         self._actions: dict[str, tuple[Any, ...]] = {}
         self._shown: _Pending | None = None
         self._watcher = None
+        self._generation = 0
+        self._key_target: tuple[Any, ...] | None = None
+        self._key_refs: tuple[Any, ...] = ()
         self.state.param.watch(self._refresh, ["pending_approvals", "pending_questions"])
         self.state.param.watch(lambda e: self._propagate(), ["decided_by"])
         self._refresh()
@@ -340,6 +348,8 @@ class PendingDock(Viewer):
 
     def _on_key(self, event):
         msg = event.data if isinstance(event.data, dict) else {}
+        if msg.get("token") != self._keys.token:
+            return
         key, card = msg.get("key"), self.card
         if key == "approve" and self.deciding is not None:
             self.approve()
@@ -352,7 +362,8 @@ class PendingDock(Viewer):
     def _decide(self, request: ApprovalRequest, approved: bool, for_chat: bool = False) -> bool:
         # Controls belong to one request object: a late click must not decide another shown now, even under the same id.
         current = self.current
-        if current is None or current is not request or self._shown is not request or current.status != "pending":
+        if (current is None or current is not request or self._shown is not request or current.status != "pending"
+                or self.state.approvals.get(request.tool_call_id) is not request):
             self._show_error("That request was already decided or is no longer shown.")
             return False
         card = self._card_for(current)
@@ -393,6 +404,7 @@ class PendingDock(Viewer):
                 one_at_a_time=True, composer_text=self.reason_input is not None,
             )
             card.on_typed = lambda text: self._show_typed(request, text)
+            card.param.watch(lambda e: self._sync_keys(), ["question_index"])
             # Only while shown: a hidden card's late Send or Skip must not answer it.
             card._active = lambda: self._shown is request and self.current is request
         old = self._cards.get(request.tool_call_id)
@@ -432,8 +444,15 @@ class PendingDock(Viewer):
 
     @param.depends("can_approve", "can_answer", "user", "labels", watch=True)
     def _propagate(self):
-        # The cards read the hooks when built; a half-made edit is worth less than a stale permission.
-        self._release(list(self._cards))
+        # The approval cards read the hooks when built; a half-made edit is worth less than a stale permission. A
+        # question still permitted keeps its card, so its answers stay in step with the typed answer in the box.
+        kept = []
+        for key, card in self._cards.items():
+            if isinstance(card, QuestionCard):
+                card.param.update(can_answer=self.can_answer, user=self.user)
+                if card.permitted:
+                    kept.append(key)
+        self._release([k for k in self._cards if k not in kept])
         self._shown = None
         self._render()
 
@@ -521,6 +540,19 @@ class PendingDock(Viewer):
             with param.edit_constant(self):
                 self.param.update(deciding=key, answering=answering)
         self._keys.mode = "approval" if key is not None else "question" if answering is not None else ""
+        self._sync_keys()
+
+    def _sync_keys(self):
+        current, card = self.current, self.card
+        step = card.question_index if isinstance(card, QuestionCard) else None
+        target = (id(current), id(card), step, self._keys.mode)
+        if target != self._key_target:
+            # The objects are kept so their ids are not reused while they name the target.
+            self._key_target, self._key_refs = target, (current, card)
+            self._generation += 1
+        field = card.current_field if isinstance(card, QuestionCard) and card._fields else None
+        options = len(field.options) if field is not None and field.choices is not None else 0
+        self._keys.param.update(token=str(self._generation), options=options)
 
     def _watch_card(self, card: ApprovalCard | None):
         if self._watcher is not None:

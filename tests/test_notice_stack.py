@@ -584,3 +584,69 @@ def test_agent_chat_waits_for_the_edit_of_the_next_question(monkeypatch):
     asyncio.run(chat.submit("final"))
     assert sent == ["final"]
     assert chat.queued == []
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_new_conversation_drops_the_previous_chats_follow_ups(monkeypatch, paused):
+    import panel as pn
+
+    from panel_agents import events as ev
+
+    sent = []
+    state = RunState(flush_interval=0)
+    drawer = AgentDrawer(state=state, chat_params={"callback": sent.append, "add_user_message": False, "queue_while_running": True})
+    chat = drawer.chat
+    monkeypatch.setattr(pn.state, "execute", lambda fn: asyncio.run(fn()))
+    state.apply(ev.RunStarted(run_id="r"))
+    asyncio.run(chat.submit("A"))
+    asyncio.run(chat.submit("B"))
+    if paused:
+        chat._pause()
+    chat.edit_queued(0)
+    state.apply(ev.RunFinished(run_id="r"))
+    assert sent == []
+
+    drawer.new_conversation()
+
+    assert chat.queued == [] and not chat.paused and chat.notices.items == []
+    assert chat.feed._widget.value_input == ""
+    asyncio.run(chat.submit("fresh"))
+    assert sent == ["fresh"]
+
+
+def test_clearing_the_edited_head_through_the_notices_sends_the_rest(monkeypatch):
+    chat, state, sent = _run_starting_chat(monkeypatch)
+    asyncio.run(chat.submit("A"))
+    asyncio.run(chat.submit("B"))
+    chat.edit_queued(0)
+    state.running = False
+    assert sent == []
+
+    chat.notices.clear(chat.notices.items[0]["id"])
+
+    assert sent == ["B"] and chat.queued == []
+    assert chat.feed._widget.value_input == ""
+
+
+def test_a_fresh_message_waits_behind_the_queue_being_sent(monkeypatch):
+    import panel as pn
+
+    sent = []
+    state = RunState()
+    held = {}
+
+    async def callback(text):
+        sent.append(text)
+        if text == "A":
+            # Still sending A, without a run marking it: the person sends C meanwhile.
+            await chat.submit("C")
+
+    chat = AgentChat(state=state, callback=callback, add_user_message=False, queue_while_running=True)
+    monkeypatch.setattr(pn.state, "execute", lambda fn: held.setdefault("next", fn))
+    state.running = True
+    asyncio.run(chat.submit("A"))
+    asyncio.run(chat.submit("B"))
+    state.running = False
+    asyncio.run(held.pop("next")())
+
+    assert sent == ["A", "B", "C"] and chat.queued == []
