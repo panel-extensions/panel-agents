@@ -33,6 +33,22 @@ logger = logging.getLogger(__name__)
 
 _Pending = ApprovalRequest | QuestionRequest
 
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """What a docked decision rests on, read once at the click."""
+
+    state: RunState
+    user: str | None
+    widget: Any
+    reason: str
+    hooks: tuple[Any, Any]
+    edited: bool
+    edited_args: dict[str, Any] | None
+    editing: bool
+    form: Any
+    values: dict[str, Any] | None
+
 _KEYS_ESM = """
 // The question shortcuts, taken before the composer sees the key and only for keys typed in this dock's composer: 1-9
 // pick one of the options shown (unless the box holds a typed answer) and Enter moves on or sends. Every message names
@@ -204,13 +220,6 @@ class PendingDock(Viewer):
     reason_input = param.Parameter(default=None, allow_refs=False, doc="""
         A text input whose text is sent as the reason with a decision and
         cleared after it, e.g. the composer's box.""")
-
-    keep_reason = param.Callable(default=None, allow_None=True, doc="""
-        Called ``(request, reason)`` with the reason of a click that
-        decided nothing once ``reason_input`` no longer holds that
-        request's reason, e.g. another item is shown, so a host keeping a
-        reason per item can give it back later; without it the reason is
-        dropped rather than put in front of another item.""")
 
     index = param.Integer(default=0, bounds=(0, None), doc="""
         Position of the item shown among ``pending``, oldest first.""")
@@ -401,36 +410,68 @@ class PendingDock(Viewer):
             self._show_error("That request was already decided or is no longer shown.")
             return False
         card = self._card_for(request)
-        if not self._permits(request, card) or (action is not None and action not in card.extra_actions):
+        if not self._drives(request, card) or (action is not None and action not in card.extra_actions):
             return False
-        state, user = self.state, self.current_user
+        # Everything the decision rests on is read once, checked, and resolved before anything is written: a watcher
+        # on any write could change the card, its hooks, its user or the item shown after the checks passed.
         if action is not None:
             approved = action.approve
-        reason = self._reason()
-        if (error := self._refusal(card, approved, reason)) is not None:
+        snap = _Snapshot(
+            state=self.state, user=self.current_user, widget=self.reason_input, reason=self._reason(),
+            hooks=(self.can_approve, card.can_approve), edited=approved and card.is_edited,
+            edited_args=copy.deepcopy(card.edited_args), editing=card.editing, form=card.form,
+            values=copy.deepcopy(card.form.value) if card.form is not None else None,
+        )
+        args = copy.deepcopy(card.edited_args if snap.edited else request.args) if approved else None
+        if not self._permits(request, card):
+            return False
+        invalid = approved and snap.editing and snap.form is not None and bool(snap.form.check())
+        if (error := self._refusal(card, approved, snap.reason)) is None and invalid:
+            fix = _is_default(card.resolved_labels, "approve")
+            error = "Fix the highlighted arguments before approving." if fix else "Fix the highlighted arguments first."
+        if error is None and snap.edited and not self._allows_edit(request, card, snap.state, snap.user, args):
+            error = f"You are not permitted to {_lower(card.resolved_labels['approve'])} the call with these arguments."
+        # The hooks above are app code; anything they changed means the checks no longer describe what would be decided.
+        if not self._unchanged(request, card, action, snap):
+            self._show_error("That request changed before it was decided, so nothing was decided.")
+            return False
+        if error is not None:
+            if invalid:
+                snap.form.validate()
             card.error = error
             return False
-        if approved and card.editing and card.form is not None and card.form.validate():
-            fix = _is_default(card.resolved_labels, "approve")
-            card.error = "Fix the highlighted arguments before approving." if fix else "Fix the highlighted arguments first."
+        touched = []
+        names = [n for n in ("value_input", "value") if snap.widget is not None and n in snap.widget.param]
+        watcher = snap.widget.param.watch(lambda e: touched.append(e), names, onlychanged=False) if names else None
+        try:
+            snap.state.resolve_approval(request.tool_call_id, approved, args=args, reason=snap.reason or None, user=snap.user)
+        except (PermissionError, ValueError) as e:
+            card.error = str(e)
             return False
-        # Every reactive write comes before the final checks: watchers on the errors or the box may change the card,
-        # its hooks, its user or which item is shown, and nothing written after the checks could undo a decision.
+        finally:
+            if watcher is not None:
+                snap.widget.param.unwatch(watcher)
+        if request.status == "pending":
+            return False
         self._show_error("")
         card.error = ""
-        widget = self.reason_input
-        # Cleared first: deciding moves on to the next item, whose own reason the box may then hold.
-        if widget is not None:
-            _set_input(widget, "")
-        done = False
-        try:
-            done = self._resolve(request, card, state, user, approved, reason)
-        finally:
-            if not done and widget is not None:
-                self._return_reason(request, reason)
-        if done and action is not None:
+        # Only a box nobody wrote to since still holds this decision's reason; a host may have put the next item's there.
+        if snap.widget is not None and not touched and snap.reason:
+            _set_input(snap.widget, "")
+        if action is not None:
             action._notify(request)
-        return done
+        return True
+
+    def _unchanged(self, request: ApprovalRequest, card: ApprovalCard, action: ApprovalAction | None, snap: _Snapshot) -> bool:
+        """Whether nothing a decision rests on changed since ``snap`` was taken; reads only, so no watcher runs."""
+        return (
+            self._still(request, card, snap.state, snap.user)
+            and (action is None or action in card.extra_actions)
+            and (self.can_approve, card.can_approve) == snap.hooks
+            and self.reason_input is snap.widget and self._reason() == snap.reason
+            and card.editing == snap.editing and card.edited_args == snap.edited_args
+            and card.form is snap.form and (snap.form is None or snap.form.value == snap.values)
+        )
 
     def _refusal(self, card: ApprovalCard, approved: bool, reason: str) -> str | None:
         """Why ``card`` needs a reason it was not given, or None."""
@@ -438,40 +479,6 @@ class PendingDock(Viewer):
         if (mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and edited)) and not reason:
             return "A reason is required for this decision."
         return None
-
-    def _resolve(self, request: ApprovalRequest, card: ApprovalCard, state: RunState, user: str | None, approved: bool, reason: str) -> bool:
-        """
-        Decide ``request`` on ``state`` as ``user``, captured at the click. The dock resolves it itself rather than
-        through the card, and checks everything again right before, with no writes in between, since watchers and app
-        hooks running since the click may have changed the card, its hooks, its user or its request.
-        """
-        if not self._still(request, card, state, user) or not self._permits(request, card):
-            self._show_error("That request changed before it was decided, so nothing was decided.")
-            return False
-        if (error := self._refusal(card, approved, reason)) is not None:
-            card.error = error
-            return False
-        edited = approved and card.is_edited
-        args = copy.deepcopy(card.edited_args if edited else request.args) if approved else None
-        if edited and not self._allows_edit(request, card, state, user, args):
-            card.error = f"You are not permitted to {_lower(card.resolved_labels['approve'])} the call with these arguments."
-            return False
-        try:
-            state.resolve_approval(request.tool_call_id, approved, args=args, reason=reason or None, user=user)
-        except (PermissionError, ValueError) as e:
-            card.error = str(e)
-            return False
-        return request.status != "pending"
-
-    def _return_reason(self, request: ApprovalRequest, reason: str):
-        """Give the reason of a click that decided nothing back to ``request``, in the box only if it still holds its reason."""
-        if not reason:
-            return
-        if self.deciding == request.tool_call_id and self.current is request:
-            if not self._reason():
-                _set_input(self.reason_input, reason)
-        elif self.keep_reason is not None:
-            self.keep_reason(request, reason)
 
     def _allows_edit(self, request: ApprovalRequest, card: ApprovalCard, state: RunState, user: str | None, args: dict[str, Any]) -> bool:
         """Whether the runner, the dock's hook and the card's live hook each allow approving ``request`` with ``args``."""
@@ -543,9 +550,9 @@ class PendingDock(Viewer):
                 return False
             return args is None or self._allows_edit(request, card, self.state, self.current_user, args)
 
+        card.param.update(params)
         # The dock's verdict, not a hook the card could replace: its refusal message, editor and toggle follow it too.
         card._host_check = host_check
-        card.param.update(params)
         return card
 
     def _actions_for(self, request: ApprovalRequest) -> tuple[Any, ...]:

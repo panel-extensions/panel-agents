@@ -389,7 +389,6 @@ class AgentChat(Viewer):
             self._dock = PendingDock(
                 self.state, can_approve=self.can_approve, can_answer=self.can_answer, kinds=self._docked_kinds(),
                 reason_input=self._feed._widget, tool_labels=self.tool_labels, approval_factory=self.approval_factory,
-                keep_reason=self._keep_reason,
             )
             self._dock.param.watch(self._sync_dock, ["pending", "index", "deciding", "answering"])
             self.param.watch(self._propagate_dock, ["can_approve", "can_answer", "tool_labels", "approval_factory"])
@@ -615,12 +614,6 @@ class AgentChat(Viewer):
         else:
             _set_text(widget, self._reasons.pop(key, ""))
         self._show_queued()
-
-    def _keep_reason(self, request, reason: str):
-        """Hold the reason of a click that decided nothing for its own approval, not the draft or another item."""
-        key = request.tool_call_id
-        if self.state.approvals.get(key) is request and request.status == "pending" and not self._reasons.get(key):
-            self._reasons[key] = reason
 
     def _on_decision(self, event):
         if not (isinstance(event, ev.ApprovalResolved) and not event.approved and event.actor is None and self._queued):

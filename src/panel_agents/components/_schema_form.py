@@ -609,6 +609,16 @@ class SchemaForm(Viewer):
         Validate the current value against the schema, display errors
         on the widgets and return them as ``"<path>: <message>"`` strings.
         """
+        errors = self._errors(show=True)
+        with param.edit_constant(self):
+            self.errors = errors
+        return errors
+
+    def check(self) -> list[str]:
+        """The errors ``validate`` would return, without displaying them or writing anything."""
+        return self._errors(show=False)
+
+    def _errors(self, show: bool) -> list[str]:
         if self._root is None:
             return []
         value = self._root.get()
@@ -623,13 +633,12 @@ class SchemaForm(Viewer):
                     walk(child, v.get(child.name, _MISSING))
                 return
             field_errors = field.errors(v)
-            field.show_errors(field_errors)
+            if show:
+                field.show_errors(field_errors)
             path = ".".join(field.path[1:] if self._wrapped else field.path) or "value"
             errors.extend(f"{path}: {e}" for e in field_errors)
 
         walk(self._root, value)
-        with param.edit_constant(self):
-            self.errors = errors
         return errors
 
     @property

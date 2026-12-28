@@ -754,56 +754,6 @@ def admin_only(state):
     state._decision_check = lambda request, user, args, approved: None if user == "admin" else "Only admin may decide."
 
 
-def test_a_watcher_changing_the_cards_user_on_clear_does_not_decide_as_that_user():
-    state = make_state()
-    admin_only(state)
-    changed = []
-    chat = AgentChat(
-        state, approval_factory=lambda r, s: ApprovalCard(r, s, extra_actions=[ApprovalAction("Change", on_decided=changed.append)]),
-    )
-    dock = chat.pending_dock
-    dock.user = "bob"
-    ask_approval(state)
-    card, box = dock.card, chat.feed._widget
-    type_text(box, "wrong channel")
-    assert not dock.approve() and state.approvals["t1"].status == "pending"
-
-    def escalate(event):
-        if event.new == "":
-            card.user = "admin"
-    box.param.watch(escalate, "value_input")
-    for button in list(dock._buttons.objects):
-        button.clicks += 1
-    request = state.approvals["t1"]
-    assert (request.status, request.user, request.reason) == ("pending", None, None) and changed == []
-    # The box is no longer t1's, so its reason waits for t1 rather than landing in the draft.
-    assert dock.deciding is None and box.value_input == ""
-    card.user = "bob"
-    assert dock.deciding == "t1" and box.value_input == "wrong channel"
-
-
-def test_a_watcher_swapping_the_cards_request_on_clear_decides_neither():
-    state, other = make_state(), make_state()
-    ask_approval(other)
-    changed = []
-    chat = AgentChat(state, approval_factory=asker_factory(changed.append))
-    dock = chat.pending_dock
-    dock.user = "alice"
-    ask_approval(state)
-    card, box = dock.card, chat.feed._widget
-    type_text(box, "wrong channel")
-
-    def swap(event):
-        if event.new == "":
-            card.param.update(request=other.approvals["t1"], state=other)
-    box.param.watch(swap, "value_input")
-    dock._buttons.objects[0].clicks += 1
-    assert state.approvals["t1"].status == "pending" and other.approvals["t1"].status == "pending"
-    assert changed == [] and box.value_input == ""
-    card.param.update(request=state.approvals["t1"], state=state)
-    assert dock.deciding == "t1" and box.value_input == "wrong channel"
-
-
 def ops_only(request, user):
     return request.args.get("channel") == "#ops"
 
@@ -895,82 +845,144 @@ def test_a_card_override_cannot_widen_who_decides(override, decision):
     assert (request.status, request.user) == ("pending", None) and changed == []
 
 
-@pytest.mark.parametrize("decision", ["approve", "change"])
-@pytest.mark.parametrize("revoke", ["chat_hook", "card_user"])
-def test_a_revocation_while_the_error_clears_decides_nothing(decision, revoke):
-    state = make_state()
-    changed = []
+SCHEMA = {"type": "object", "properties": {"channel": {"type": "string", "minLength": 2}}, "required": ["channel"]}
+
+
+def mid_decision_chat(**card_params):
+    """A chat whose card hook runs ``trigger[0]`` once while a click is being decided."""
+    state, other = make_state(), make_state()
+    ask_approval(other)
+    changed, trigger = [], []
+
+    def hook(request, user):
+        if trigger:
+            trigger.pop()()
+        return True
+
     chat = AgentChat(state, approval_factory=lambda r, s: ApprovalCard(
-        r, s, require_reason="always", extra_actions=[ApprovalAction("Change", on_decided=changed.append)],
+        r, s, can_approve=hook, extra_actions=[ApprovalAction("Change", on_decided=changed.append)], **card_params,
     ))
-    dock = chat.pending_dock
-    ask_approval(state)
-    card, box = dock.card, chat.feed._widget
-
-    def click():
-        if decision == "approve":
-            return dock.approve()
-        dock._buttons.objects[0].clicks += 1
-
-    click()
-    assert card.error and state.approvals["t1"].status == "pending"
-
-    def on_clear(event):
-        if not event.new:
-            if revoke == "chat_hook":
-                chat.can_approve = lambda request, user: False
-            else:
-                card.user = "mallory"
-    card.param.watch(on_clear, "error")
-    type_text(box, "go ahead")
-    click()
-    request = state.approvals["t1"]
-    assert (request.status, request.user, request.reason) == ("pending", None, None) and changed == []
-
-
-def test_a_failed_click_keeps_its_reason_with_its_request_when_the_dock_steps():
-    state = make_state()
-    chat = AgentChat(state)
-    dock = chat.pending_dock
-    ask_approval(state, "t1", timestamp=1.0)
+    ask_approval(state, "t1", timestamp=1.0, schema=SCHEMA)
     ask_approval(state, "t2", timestamp=2.0)
-    box = chat.feed._widget
-    type_text(box, "t1's reason")
-    stepped = []
+    return state, other, chat, changed, trigger
 
-    def step_on_clear(event):
-        if not event.new and not stepped:
-            stepped.append(True)
-            dock.step(1)
-    box.param.watch(step_on_clear, "value_input")
+
+MUTATIONS = {
+    "card_user": lambda chat, card, other: setattr(card, "user", "mallory"),
+    "card_request": lambda chat, card, other: card.param.update(request=other.approvals["t1"], state=other),
+    "chat_hook": lambda chat, card, other: setattr(chat, "can_approve", lambda request, user: False),
+    "card_hook": lambda chat, card, other: setattr(card, "can_approve", lambda request, user: True),
+    "step": lambda chat, card, other: chat.pending_dock.step(1),
+    "action": lambda chat, card, other: setattr(card, "extra_actions", []),
+    "form": lambda chat, card, other: setattr(card.form.field("channel"), "value", "x"),
+    "reason_input": lambda chat, card, other: setattr(chat.pending_dock, "reason_input", None),
+    "reason": lambda chat, card, other: type_text(chat.feed._widget, "something else"),
+}
+
+
+@pytest.mark.parametrize(("mutation", "decision"), [
+    (m, d) for m in MUTATIONS for d in ("approve", "action") if (m, d) != ("action", "approve")
+])
+def test_a_change_made_while_a_click_is_checked_decides_nothing(mutation, decision):
+    state, other, chat, changed, trigger = mid_decision_chat()
+    dock, box = chat.pending_dock, chat.feed._widget
+    card = dock.card
+    edit_channel(card, "#data")
+    type_text(box, "go ahead")
+    trigger.append(lambda: MUTATIONS[mutation](chat, card, other))
+    if decision == "approve":
+        assert not dock.approve()
+    else:
+        dock._extras_for(dock.current, card)[0].clicks += 1
+    assert not trigger
+    for request in (state.approvals["t1"], other.approvals["t1"]):
+        assert (request.status, request.user, request.reason) == ("pending", None, None)
+    assert changed == []
+
+
+def test_an_edit_made_invalid_while_a_click_is_checked_is_not_approved():
+    state, other, chat, changed, trigger = mid_decision_chat()
+    dock = chat.pending_dock
+    card = dock.card
+    edit_channel(card, "#data")
+    trigger.append(lambda: setattr(card.form.field("channel"), "value", "x"))
+    assert not dock.approve()
+    assert state.approvals["t1"].status == "pending"
+    assert not dock.approve() and "Fix the highlighted" in card.error
+
+
+def test_a_click_that_decides_nothing_leaves_the_box_with_its_request():
+    state, other, chat, changed, trigger = mid_decision_chat()
+    dock, box = chat.pending_dock, chat.feed._widget
+    type_text(box, "t1's reason")
+    trigger.append(lambda: dock.step(1))
     assert not dock.approve()
     assert dock.deciding == "t2" and box.value_input == ""
-    assert dock.approve()
-    t2 = state.approvals["t2"]
-    assert (t2.status, t2.reason) == ("approved", None)
+    dock.step(-1)
     assert dock.deciding == "t1" and box.value_input == "t1's reason"
+    assert dock.approve() and state.approvals["t1"].reason == "t1's reason"
 
 
-def test_a_failed_click_keeps_its_reason_out_of_the_draft_on_revoke_and_regrant():
-    state = make_state()
-    chat = AgentChat(state)
+def test_a_click_that_decides_nothing_keeps_its_reason_out_of_the_draft():
+    state, other, chat, changed, trigger = mid_decision_chat()
     dock, box = chat.pending_dock, chat.feed._widget
+    state.resolve_approval("t2", True)
+    chat.can_approve = lambda request, user: False
     type_text(box, "my draft")
-    ask_approval(state)
+    chat.can_approve = None
     assert dock.deciding == "t1" and box.value_input == ""
     type_text(box, "the reason")
-
-    def revoke_on_clear(event):
-        if not event.new and dock.deciding == "t1":
-            chat.can_approve = lambda request, user: False
-    watcher = box.param.watch(revoke_on_clear, "value_input")
+    trigger.append(lambda: setattr(chat, "can_approve", lambda request, user: False))
     assert not dock.approve()
     assert dock.deciding is None and box.value_input == "my draft"
-    box.param.unwatch(watcher)
     chat.can_approve = None
     assert dock.deciding == "t1" and box.value_input == "the reason"
     assert dock.approve() and state.approvals["t1"].reason == "the reason"
     assert box.value_input == "my draft"
+
+
+@pytest.mark.parametrize("after", ["revoke", "step"])
+def test_watchers_on_the_cleanup_after_a_decision_keep_the_draft_and_other_reasons(after):
+    state, other, chat, changed, trigger = mid_decision_chat(require_reason="always")
+    dock, box = chat.pending_dock, chat.feed._widget
+    state.resolve_approval("t2", True)
+    chat.can_approve = lambda request, user: False
+    type_text(box, "my precious draft")
+    chat.can_approve = None
+    ask_approval(state, "t3", timestamp=3.0)
+    dock.step(1)
+    type_text(box, "t3's reason")
+    dock.step(-1)
+    card = dock.card
+    assert not dock.approve() and card.error
+
+    def on_clear(event):
+        if not event.new:
+            if after == "revoke":
+                chat.can_approve = lambda request, user: False
+            else:
+                dock.step(1)
+    card.param.watch(on_clear, "error")
+    type_text(box, "go ahead")
+    assert dock.approve()
+    assert (state.approvals["t1"].status, state.approvals["t1"].reason) == ("approved", "go ahead")
+    if after == "revoke":
+        assert dock.deciding is None and box.value_input == "my precious draft"
+    else:
+        assert dock.deciding == "t3" and box.value_input == "t3's reason"
+        assert dock.approve() and state.approvals["t3"].reason == "t3's reason"
+        assert box.value_input == "my precious draft"
+
+
+def test_a_standalone_box_is_cleared_after_a_decision():
+    state = make_state()
+    box = pn.ui.TextInput()
+    dock = PendingDock(state, reason_input=box)
+    ask_approval(state, "t1", timestamp=1.0)
+    ask_approval(state, "t2", timestamp=2.0)
+    type_text(box, "why")
+    assert dock.approve() and state.approvals["t1"].reason == "why"
+    assert dock.deciding == "t2" and box.value_input == ""
 
 
 def test_replacing_the_cards_hook_keeps_the_chats_refusal_on_the_card():
@@ -994,3 +1006,10 @@ def test_revoking_while_editing_closes_the_editor():
     assert card.editing and not card._edit_toggle.disabled
     card.can_approve = lambda request, user: False
     assert not card.editing and card._edit_toggle.disabled and not dock._footer.visible
+
+
+def test_a_card_built_editing_stays_open_for_a_permitted_user():
+    state = make_state()
+    dock = PendingDock(state, user="alice", approval_factory=lambda r, s: ApprovalCard(r, s, editing=True))
+    ask_approval(state, schema=SCHEMA)
+    assert dock.permitted and dock.card.editing

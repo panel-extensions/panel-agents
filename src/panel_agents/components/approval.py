@@ -338,7 +338,8 @@ class ApprovalCard(Viewer):
     show_actions = param.Boolean(default=True, doc="""
         Whether the card shows its reason field and decision buttons. A
         host deciding through its own controls, such as ``PendingDock``,
-        hides them and passes the reason to ``approve`` and ``deny``.""")
+        hides them and resolves the request itself with the reason it
+        collects.""")
 
     preview = param.Parameter(default=None, doc="""
         An app's own view of what the call does, e.g. a chart it would
