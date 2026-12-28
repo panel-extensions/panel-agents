@@ -28,7 +28,8 @@ PUBLIC = {
     "panel_agents.audit": ["AuditLog"],
     "panel_agents.context": ["current_run_id", "current_tool_call_id"],
     "panel_agents.components": [
-        "AgentChat", "AgentDrawer", "AnswerAction", "AnswerCard", "ApprovalAction", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell", "ArtifactPane",
+        "AgentChat", "AgentDrawer", "AnswerAction", "AnswerCard", "ApprovalAction", "ApprovalCard", "ApprovalQueue", "ArtifactAction", "ArtifactCell",
+        "ArtifactPane",
         "ArtifactView", "GuardrailLog", "Mention", "ModelCallCard", "ModelChoice", "ModelPicker", "Notice", "NoticeAction", "NoticeStack",
         "PendingDock", "QuestionCard",
         "RunTrace", "SchemaForm", "Snackbar", "SpanView", "StepItem", "StepList", "ToolCallCard", "approval_factory", "question_factory",

@@ -252,6 +252,21 @@ class ApprovalAction:
     description: str = ""
     """The button's tooltip."""
 
+    def _notify(self, request: ApprovalRequest):
+        if self.on_decided is None:
+            return
+        try:
+            self.on_decided(request)
+        except Exception:
+            logger.exception("ApprovalAction: the %r action's on_decided failed.", self.label)
+
+    def _button(self, **params) -> pn.ui.Button:
+        """A button showing the action; the host binds what a click does."""
+        return pn.ui.Button(
+            label=self.label, color=self.color, variant=self.variant, size="small",
+            description=self.description or None, **params,
+        )
+
 
 class ApprovalCard(Viewer):
     """
@@ -379,9 +394,9 @@ class ApprovalCard(Viewer):
             flex_wrap="wrap", justify_content="space-between", align_items="center", gap="4px",
             sizing_mode="stretch_width", margin=0,
         )
-        self._extras = pmui.Row(margin=0)
-        self._actions_row = pmui.Row(
-            pn.Spacer(sizing_mode="stretch_width"), self._extras, self._deny, self._approve, sizing_mode="stretch_width", margin=0,
+        self._extras = pn.ui.Row(margin=0)
+        self._actions_row = pn.ui.Row(
+            pn.ui.Spacer(sizing_mode="stretch_width"), self._extras, self._deny, self._approve, sizing_mode="stretch_width", margin=0,
         )
         self._pending_view = pmui.Column(sizing_mode="stretch_width", margin=0)
         self._layout = pmui.Paper(
@@ -449,16 +464,13 @@ class ApprovalCard(Viewer):
     def __panel__(self):
         return self._layout
 
-    @param.depends("extra_actions", watch=True)
+    @param.depends("extra_actions", "show_actions", watch=True)
     def _sync_extras(self):
+        # A host deciding through its own controls shows the actions itself.
         self._extras.objects = [
-            pmui.Button(
-                label=action.label, color=action.color, variant=action.variant, size="small", margin=(4, 4),
-                description=action.description or None, disabled=not self.permitted,
-                on_click=lambda e, a=action: self.act(a),
-            )
+            action._button(margin=(4, 4), disabled=not self.permitted, on_click=lambda e, a=action: self.act(a))
             for action in self.extra_actions
-        ]
+        ] if self.show_actions else []
 
     @property
     def form(self) -> SchemaForm | None:
@@ -611,11 +623,7 @@ class ApprovalCard(Viewer):
         """
         if not self._resolve(action.approve, reason):
             return False
-        if action.on_decided is not None:
-            try:
-                action.on_decided(self.request)
-            except Exception:
-                logger.exception("ApprovalCard: the %r action's on_decided failed.", action.label)
+        action._notify(self.request)
         return True
 
     def _resolve(self, approved: bool, reason: str | None = None) -> bool:

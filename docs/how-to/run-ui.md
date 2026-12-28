@@ -235,29 +235,45 @@ Who may decide follows the runner's approval policy and the chat's `can_approve`
 
 ### Custom approval cards in the dock
 
-An app with an approval card of its own keeps it in the dock: the dock shows the card `approval_factory` builds, while it still owns the order and the stepper, the input as the reason, and who may decide. Build an `ApprovalCard`, or a subclass, and give it a `preview` of what the call does above the arguments and `extra_actions` for decisions of its own beside Deny and Approve, such as a Change that denies the call and opens the app's editor. A subclass can also add its own `can_approve`, here letting only the person who asked decide:
+An app with an approval card of its own keeps it in the dock: the dock shows the `ApprovalCard` that `approval_factory` builds, while it still owns the order and the stepper, the input as the reason, the decision buttons and who may decide. Give the card a `preview` of what the call does, shown above the arguments, and `extra_actions` for decisions of its own beside Deny and Approve, such as a Change that denies the call and opens the app's editor. Its own `can_approve` can narrow who decides, here to the person who started the run:
 
 ```python
 import panel as pn
-import param
 
 from panel_agents import AgentChat, ApprovalAction, ApprovalCard
+from panel_agents.security import untrusted_markdown
+
+# Filled by the app where it starts each run for a signed-in user, never from what the model sends.
+started_by: dict[str, str] = {}
+
+channel_picker = pn.ui.Select(label="Channel", options=["#ops", "#data"], visible=False)
 
 
-class PostCard(ApprovalCard):
-    asked_by = param.String(default=None, allow_None=True)
-
-    def __init__(self, request, state, **params):
-        super().__init__(request, state, can_approve=lambda r, user: user == self.asked_by, **params)
-        self.preview = pn.ui.Markdown(f"Posts the chart to **{self.request.args['channel']}**")
-        self.extra_actions = [ApprovalAction("Change", on_decided=open_channel_picker)]
+def started_it(request, user):
+    requester = started_by.get(request.run_id)
+    return requester is not None and user == requester
 
 
-chat = AgentChat(runner=runner, approval_factory=lambda request, state: PostCard(request, state, asked_by=user))
+def open_channel_picker(request):
+    channel_picker.param.update(value=request.args.get("channel"), visible=True)
+
+
+def approval_card(request, state):
+    card = ApprovalCard(request, state, can_approve=started_it)
+    if request.tool_name == "post_message":
+        # The channel is the model's choice: shown through the inert Markdown handling, never as raw Markdown.
+        card.preview = untrusted_markdown(f"Posts the chart to {request.args.get('channel', 'no channel')}")
+        card.extra_actions = [ApprovalAction("Change", on_decided=open_channel_picker)]
+    return card
+
+
+chat = AgentChat(runner=runner, approval_factory=approval_card)
 ```
 
-The dock embeds the card and hides its reason field and buttons; Deny, Approve and each extra action sit in the dock's footer and decide through the card with the reason typed in the input. An `ApprovalAction` approves or denies exactly as those do, and calls `on_decided` with the request only once the decision went through.
+The dock embeds the card and hides its reason field and buttons; Deny, Approve and each extra action sit in the dock's footer and decide with the reason typed in the input. An `ApprovalAction` approves or denies exactly as those do, and calls `on_decided` with the request only once the decision went through.
 
-The card cannot widen who may decide. Its own `can_approve` (here, only the person who asked) and the chat's `can_approve` must both allow the current user, the runner's policy still checks the decision in `RunState.resolve_approval`, and a refused user sees the card without the footer. A factory returning anything other than an `ApprovalCard` for the docked call, a Markdown placeholder say, is shown in the dock as it is, without the dock's controls. No key decides an approval: Enter and the digit shortcuts only answer questions.
+The card can narrow who decides but not widen it. The dock decides as its own `user` (the session's user by default), only the request it shows and only on its own `RunState`; the card's `can_approve` and the chat's must both allow that user, and the runner's policy still checks the decision in `RunState.resolve_approval`. A refused user sees the card without the footer. The factory must return an `ApprovalCard` for the request and state it is given, with `user` unset or equal to the dock's and its own buttons hidden; anything else, a wrapped card or a Markdown pane say, is never mounted, and the dock says the call cannot be decided there. An app whose approvals are not `ApprovalCard`s keeps them in the tool calls with `dock_pending=False`. No key decides an approval: Enter and the digit shortcuts only answer questions.
+
+The `preview` is the app's own content and is shown as it is. Keep decision controls out of it, since only the dock's footer applies the dock's checks, and render the call's arguments, which the model chose, as untrusted text as above.
 
 An `AgentDrawer` floats the same notices at the bottom centre of the page while it is closed. For a page with no chat on screen, place a stack yourself with `NoticeStack(placement="detached")`, or one that follows another with `NoticeStack(source=chat.notices, placement="detached")`.

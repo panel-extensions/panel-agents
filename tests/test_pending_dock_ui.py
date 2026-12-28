@@ -233,3 +233,15 @@ def test_a_custom_approval_card_docks_with_its_preview_and_action(page, user):
     assert (state.approvals["t1"].reason, state.approvals["t1"].user) == ("wrong channel", "alice")
     expect(dock).to_be_hidden()
     expect(textarea).to_have_value("")
+
+
+def test_a_view_the_dock_cannot_decide_through_shows_no_controls(page):
+    chat, state = _chat(page, approval_factory=lambda request, state: pn.ui.Column(ApprovalCard(request, state)))
+    _ask(state, "t1", 1.0)
+
+    dock = page.locator(".pending-dock")
+    expect(dock.locator(".pending-dock-unsupported")).to_contain_text("This call cannot be decided here.")
+    expect(dock).to_contain_text("Post to Slack?")
+    expect(dock.locator("button", has_text="Approve")).to_have_count(0)
+    expect(page.locator("button", has_text="Approve")).to_have_count(0)
+    assert state.approvals["t1"].status == "pending"

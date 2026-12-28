@@ -637,21 +637,95 @@ def test_the_dock_hook_holds_even_when_a_card_overrides_permitted():
     assert not dock.approve() and state.approvals["t1"].status == "pending"
 
 
-def test_a_view_that_cannot_be_decided_through_is_shown_without_controls():
+def test_a_card_overriding_permitted_cannot_skip_its_own_hook():
+    class Lenient(ApprovalCard):
+        @property
+        def permitted(self):
+            return True
+
     state = make_state()
-    other = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: Lenient(r, s, can_approve=lambda request, user: False))
+    ask_approval(state)
+    assert not dock.permitted and not dock._footer.visible
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+
+
+def wrapped(r, s):
+    return pn.ui.Column(ApprovalCard(r, s))
+
+
+@pytest.mark.parametrize("factory", ["markdown", "wrapped", "other_call", "same_id_other_state", "own_user", "own_identity"])
+def test_a_view_the_dock_cannot_decide_through_is_never_mounted(factory):
+    class Admin(ApprovalCard):
+        @property
+        def current_user(self):
+            return "admin"
+
+    state, other = make_state(), make_state()
     ask_approval(other, "elsewhere")
-    views = {
+    ask_approval(other, "t1")
+    built, decided = [], []
+    factories = {
         "markdown": lambda r, s: pn.ui.Markdown("mine"),
+        "wrapped": wrapped,
         "other_call": lambda r, s: ApprovalCard(other.approvals["elsewhere"], other),
+        "same_id_other_state": lambda r, s: ApprovalCard(other.approvals[r.tool_call_id], other),
+        "own_user": lambda r, s: ApprovalCard(r, s, user="admin"),
+        "own_identity": lambda r, s: Admin(r, s),
     }
-    for factory in views.values():
-        dock = PendingDock(state, approval_factory=factory)
-        ask_approval(state, f"t{id(factory)}")
-        assert dock.current is not None and not dock.permitted
-        assert not dock._footer.visible and dock.deciding is None
-        assert not dock.approve()
-    assert all(r.status == "pending" for r in [*state.approvals.values(), *other.approvals.values()])
+
+    def factory_fn(r, s):
+        view = factories[factory](r, s)
+        if isinstance(view, ApprovalCard):
+            view.extra_actions = [ApprovalAction("Change", on_decided=decided.append)]
+        built.append(view)
+        return view
+
+    dock = PendingDock(state, approval_factory=factory_fn, user="bob")
+    ask_approval(state)
+    assert dock.current is state.approvals["t1"] and built
+    assert dock._body.objects == [dock._inert] and dock._buttons.objects == []
+    assert not dock.permitted and not dock._footer.visible and dock.deciding is None
+    assert not dock.approve() and not dock.deny()
+    assert all(r.status == "pending" for r in [*state.approvals.values(), *other.approvals.values()]) and decided == []
+
+
+def test_a_docked_card_decides_as_the_dock_user_even_if_the_app_changes_it():
+    state = make_state()
+    changed = []
+    dock = PendingDock(state, approval_factory=asker_factory(changed.append), user="alice")
+    ask_approval(state)
+    card = dock.card
+    assert card.user == "alice" and dock.permitted
+    card.user = "admin"
+    assert not dock.permitted and not dock._footer.visible and dock.deciding is None
+    assert dock._body.objects == [dock._inert]
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+    card.user = "alice"
+    card.show_actions = True
+    assert not dock.permitted and dock._body.objects == [dock._inert]
+    card.show_actions = False
+    assert dock.permitted and dock._body.objects[0] in (card, card.__panel__()) and dock._footer.visible
+    dock.reason_input = pn.ui.TextInput()
+    type_text(dock.reason_input, "nope")
+    dock._buttons.objects[0].clicks += 1
+    request = state.approvals["t1"]
+    assert (request.status, request.user, request.reason) == ("denied", "alice", "nope") and changed == [request]
+
+
+def test_the_dock_follows_the_cards_permission_and_batched_changes():
+    state = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: ApprovalCard(r, s))
+    ask_approval(state)
+    card = dock.card
+    assert dock.permitted and dock._footer.visible and dock.deciding == "t1"
+    card.can_approve = lambda request, user: False
+    assert not dock.permitted and not dock._footer.visible and dock.deciding is None
+    card.can_approve = lambda request, user: True
+    assert dock.permitted and dock._footer.visible and dock.deciding == "t1"
+    card.param.update(editing=True, extra_actions=[ApprovalAction("New")])
+    assert [b.label for b in dock._buttons.objects] == ["New", "Deny", "Approve"]
+    assert card._extras.objects == []
 
 
 def test_no_key_decides_a_custom_approval():

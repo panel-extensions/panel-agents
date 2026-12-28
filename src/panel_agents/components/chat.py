@@ -154,8 +154,11 @@ class AgentChat(Viewer):
 
     approval_factory = param.Callable(default=None, doc="""
         Callable ``(ApprovalRequest, RunState) -> Viewable`` rendering
-        pending approvals inside tool call cards. Defaults to the
-        ApprovalCard factory; set to None to show a placeholder.""")
+        pending approvals. Defaults to the ApprovalCard factory; set to
+        None to show a placeholder. With ``dock_pending`` the dock shows
+        the card it builds, which must then be an ``ApprovalCard``, see
+        ``PendingDock.approval_factory``; otherwise, or in a readonly
+        chat, the card is rendered inside the tool call.""")
 
     question_factory = param.Callable(default=None, doc="""
         Callable ``(QuestionRequest, RunState) -> Viewable`` rendering the
@@ -319,8 +322,8 @@ class AgentChat(Viewer):
         call, pointing at the dock while it waits and recording the
         decision once made. While an approval waits, the input's text is
         the reason sent with the decision; what was typed before comes
-        back afterwards. The dock shows the cards ``approval_factory``
-        builds, deciding through them with its own checks added, see
+        back afterwards. The dock shows the ``ApprovalCard`` that
+        ``approval_factory`` builds, deciding with its own checks, see
         ``PendingDock.approval_factory``; with no factory, approvals stay in
         their cards. Questions stay in their cards when ``question_factory``
         is not the default one. A readonly chat has no input and keeps them

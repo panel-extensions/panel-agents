@@ -162,8 +162,9 @@ def test_approval_factory_reaches_cards(dock_pending):
     state.apply(ev.ApprovalRequested(tool_call_id="t1", tool_name="drop_table"))
     card = chat.view_for(state.tool_calls["t1"])
     if dock_pending:
-        # Not an ApprovalCard, so the dock shows it as it is, without controls of its own.
-        assert chat.pending_dock.card.object == "drop_table" and not chat.pending_dock.permitted
+        # Not an ApprovalCard, so the dock does not mount it and has no controls for the call.
+        dock = chat.pending_dock
+        assert dock._body.objects == [dock._inert] and not dock.permitted and not dock._footer.visible
         assert not card._approval.visible
     else:
         assert card._approval[0].object == "drop_table"
