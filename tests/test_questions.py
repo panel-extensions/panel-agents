@@ -58,7 +58,7 @@ def asking_model(questions=QUESTIONS, tool_name="ask_user_question"):
 
 def make_runner(answerer=None, **kwargs):
     agent = Agent(asking_model(**kwargs), capabilities=[AskUser(answerer=answerer)])
-    return AgentRunner(agent, RunState(flush_interval=0))
+    return AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0))
 
 
 def on_question(state, action):
@@ -240,7 +240,7 @@ async def test_an_answerer_that_fails_closes_the_question():
             return ModelResponse(parts=[ToolCallPart("ask_user_question", {"questions": QUESTIONS}, tool_call_id="q-1")])
         return ModelResponse(parts=[TextPart("I picked EU.")])
 
-    runner = AgentRunner(Agent(streaming(model), capabilities=[AskUser(answerer=answerer)]), RunState(flush_interval=0))
+    runner = AgentRunner(Agent(streaming(model), capabilities=[AskUser(answerer=answerer)]), RunState(decided_by="anyone", flush_interval=0))
     assert await runner.run("Build the report") == "I picked EU."
 
     state = runner.state
@@ -295,7 +295,7 @@ async def test_a_prefixed_question_tool_is_matched_by_name():
         asking_model(tool_name="team_ask_user_question"),
         capabilities=[PrefixTools(wrapped=AskUser(answerer=None), prefix="team")],
     )
-    runner = AgentRunner(agent, RunState(flush_interval=0))
+    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0))
     state = runner.state
     on_question(state, lambda e: state.answer_question(e.tool_call_id, ANSWERS))
     assert json.loads(await runner.run("Build the report"))["Region"] == ["US"]
@@ -317,7 +317,7 @@ async def test_other_deferred_calls_are_not_questions():
     def ask_user_question(questions: list) -> str:
         raise CallDeferred()
 
-    runner = AgentRunner(agent, RunState(flush_interval=0))
+    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0))
     output = await runner.run("Go")
     assert isinstance(output, DeferredToolRequests)
     assert not runner.state.questions
@@ -338,7 +338,7 @@ async def test_replaying_the_events_reproduces_the_answered_question(tmp_path):
 
 
 def test_a_question_without_options_takes_a_typed_answer():
-    state = RunState(flush_interval=0)
+    state = RunState(decided_by="anyone", flush_interval=0)
     state.apply(ev.QuestionAsked(tool_call_id="q", questions=[{"header": "Name", "question": "Name it?"}], run_id="r"))
     assert state.tool_calls["q"].status == "awaiting_answer"
     with pytest.raises(ValueError, match="Type an answer"):
@@ -349,7 +349,7 @@ def test_a_question_without_options_takes_a_typed_answer():
 
 
 def test_answers_in_the_log_that_do_not_fit_change_nothing():
-    state = RunState(flush_interval=0)
+    state = RunState(decided_by="anyone", flush_interval=0)
     state.apply(ev.QuestionAsked(tool_call_id="q", questions=QUESTIONS, run_id="r"))
     state.apply(ev.QuestionAnswered(tool_call_id="q", answers=[{"header": "Region", "selected": ["Mars"]}]))
     assert state.questions["q"].status == "pending"
@@ -359,7 +359,7 @@ def test_answers_in_the_log_that_do_not_fit_change_nothing():
 
 
 def asked_state(questions=QUESTIONS):
-    state = RunState(flush_interval=0)
+    state = RunState(decided_by="anyone", flush_interval=0)
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ToolCallStart(tool_call_id="q-1", tool_name="ask_user_question", run_id="r"),
@@ -487,7 +487,7 @@ def test_queue_and_drawer_count_questions_with_approvals():
 def test_questions_waiting_on_the_runs_answerer_are_read_only_until_they_reach_the_person():
     from panel_agents import AgentChat, AgentDrawer, ApprovalQueue, QuestionCard
 
-    state = RunState(flush_interval=0)
+    state = RunState(decided_by="anyone", flush_interval=0)
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ToolCallStart(tool_call_id="q-1", tool_name="ask_user_question", run_id="r"),

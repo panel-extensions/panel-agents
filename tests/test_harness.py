@@ -79,7 +79,7 @@ def looped():
         DetectLoops(repeated_call_threshold=3),
         ReportContextUsage(context_window=8000),
         WarnNearLimits(max_iterations=8),
-    ]), RunState(flush_interval=0))
+    ]), RunState(decided_by="anyone", flush_interval=0))
     asyncio.run(runner.run("Where does Ada live?", usage_limits=UsageLimits(request_limit=10)))
     return runner
 
@@ -148,7 +148,7 @@ class _Survey(AbstractCapability):
 
 
 async def test_unknown_capability_events_and_notices_are_kept():
-    runner = AgentRunner(text_agent([_Survey()]), RunState(flush_interval=0))
+    runner = AgentRunner(text_agent([_Survey()]), RunState(decided_by="anyone", flush_interval=0))
     await runner.run("Hi")
     [survey] = reports(runner.state, "survey.answered")
     assert (survey.severity, survey.summary, survey.data["answers"]) == ("info", "Survey: answered", 3)
@@ -208,7 +208,7 @@ async def wait_for(condition, timeout=3):
 
 
 async def test_a_call_the_reviewer_approves_never_asks_a_person_and_records_who_approved():
-    runner = AgentRunner(sql_agent([reviewer()]), RunState(flush_interval=0), approval_policy=ApprovalPolicy(["run_sql"]))
+    runner = AgentRunner(sql_agent([reviewer()]), RunState(decided_by="anyone", flush_interval=0), approval_policy=ApprovalPolicy(["run_sql"]))
     asked = []
     runner.state.subscribe(lambda e: isinstance(e, ev.ApprovalRequested) and asked.append((e.tool_call_id, runner.state.tool_calls[e.tool_call_id].status)))
     task = asyncio.ensure_future(runner.run("clean up"))
@@ -227,7 +227,7 @@ async def test_a_call_the_reviewer_approves_never_asks_a_person_and_records_who_
 
 async def test_a_reviewer_decision_holds_under_a_policy_with_approvers():
     policy = ApprovalPolicy([ApprovalRule("run_sql", approvers={"admin"})])
-    runner = AgentRunner(sql_agent([reviewer()]), RunState(flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(sql_agent([reviewer()]), RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
     task = asyncio.ensure_future(runner.run("clean up"))
     await wait_for(lambda: runner.state.pending_approvals)
     runner.state.resolve_approval("risky", approved=False, user="admin")
@@ -242,7 +242,7 @@ class _DenyAll(AbstractCapability):
 
 
 async def test_calls_another_handler_denies_are_recorded_as_denied_by_it():
-    runner = AgentRunner(sql_agent([_DenyAll()]), RunState(flush_interval=0), approval_policy=ApprovalPolicy(["run_sql"]))
+    runner = AgentRunner(sql_agent([_DenyAll()]), RunState(decided_by="anyone", flush_interval=0), approval_policy=ApprovalPolicy(["run_sql"]))
     await asyncio.wait_for(runner.run("clean up"), 3)
     for tool_call_id in ("safe", "risky"):
         request = runner.state.approvals[tool_call_id]
@@ -252,7 +252,7 @@ async def test_calls_another_handler_denies_are_recorded_as_denied_by_it():
 
 async def test_nobody_answering_denies_the_call_after_the_timeout():
     policy = ApprovalPolicy(["run_sql"], timeout=0.2)
-    runner = AgentRunner(sql_agent(), RunState(flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(sql_agent(), RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
     await asyncio.wait_for(runner.run("clean up"), 3)
     for tool_call_id in ("safe", "risky"):
         request = runner.state.approvals[tool_call_id]
@@ -263,7 +263,7 @@ async def test_nobody_answering_denies_the_call_after_the_timeout():
 
 async def test_a_person_deciding_in_time_is_not_overruled_by_the_timeout():
     policy = ApprovalPolicy([ApprovalRule("run_sql", timeout=0.5)])
-    runner = AgentRunner(sql_agent(), RunState(flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(sql_agent(), RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
     task = asyncio.ensure_future(runner.run("clean up"))
     await wait_for(lambda: len(runner.state.pending_approvals) == 2)
     runner.state.resolve_approval("safe", approved=True, user="ada")
@@ -303,7 +303,7 @@ def text_agent(capabilities, seen=None):
 ])
 async def test_compaction_keeps_the_full_history_and_marks_where_it_happened(capability, summary):
     seen = []
-    runner = AgentRunner(text_agent([capability], seen), RunState(flush_interval=0))
+    runner = AgentRunner(text_agent([capability], seen), RunState(decided_by="anyone", flush_interval=0))
     history = long_history()
     runner.messages = list(history)
     await runner.run("one more")
@@ -326,7 +326,7 @@ async def test_compaction_keeps_the_full_history_and_marks_where_it_happened(cap
 
 
 async def test_assigning_messages_restarts_the_transcript():
-    runner = AgentRunner(text_agent([]), RunState(flush_interval=0), messages=long_history(1))
+    runner = AgentRunner(text_agent([]), RunState(decided_by="anyone", flush_interval=0), messages=long_history(1))
     assert len(runner.transcript) == 4
     await runner.run("hi")
     assert runner.transcript == runner.messages and len(runner.messages) == 6
@@ -335,7 +335,7 @@ async def test_assigning_messages_restarts_the_transcript():
 
 
 async def test_without_compaction_the_history_is_what_pydantic_ai_returned():
-    runner = AgentRunner(text_agent([ReportContextUsage(context_window=64_000)]), RunState(flush_interval=0))
+    runner = AgentRunner(text_agent([ReportContextUsage(context_window=64_000)]), RunState(decided_by="anyone", flush_interval=0))
     runner.messages = long_history(2)
     await runner.run("one more")
     assert len(runner.messages) == 10 and runner.transcript == runner.messages

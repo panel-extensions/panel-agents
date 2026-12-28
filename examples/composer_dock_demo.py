@@ -35,7 +35,11 @@ def app():
     # Built per session in a closure: the run keeps going after the served module is gone.
     state = RunState(flush_interval=0)
     ids = itertools.count()
-    policy = ApprovalPolicy([ApprovalRule("slack_post_message", allow_for_chat=True), "send_email"])
+    # The demo's tools are its own, so it trusts its own list of the ones that may be approved for the chat.
+    policy = ApprovalPolicy(
+        [ApprovalRule("slack_post_message", allow_for_chat=True), "send_email"],
+        grantable=lambda name, tool_def: name in {"slack_post_message"},
+    )
     conversation = "demo"
 
 

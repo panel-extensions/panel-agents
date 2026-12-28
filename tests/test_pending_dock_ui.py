@@ -124,10 +124,11 @@ def test_questions_one_at_a_time_and_paused_follow_ups_on_a_phone(page, dark):
     expect(dock).to_contain_text("Which years?")
     region = dock.locator("p.MuiTypography-body1", has_text="Which region?")
     expect(region).to_be_hidden()
-    dock.get_by_text("2022-2025", exact=True).click()
-    dock.locator(".question-next button").click()
+    expect(dock.locator(".question-step-count")).to_have_text("1 of 2")
+    # Options are numbered for the keys, and a single-choice pick moves on by itself.
+    dock.get_by_text("1. 2022-2025", exact=True).click()
     expect(region).to_be_visible()
-    dock.get_by_text("EU", exact=True).click()
+    dock.get_by_text("1. EU", exact=True).click()
     dock.locator(".question-send button").click()
     wait_until(lambda: state.questions["q1"].status == "answered", page)
 
@@ -138,3 +139,43 @@ def test_questions_one_at_a_time_and_paused_follow_ups_on_a_phone(page, dark):
     box = page.get_by_text("Paused: and per state?").bounding_box()
     assert box["x"] + box["width"] <= 390
     assert chat.queued == ["and per state?"]
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_keys_answer_questions_and_decide_approvals_on_a_phone(page, dark):
+    chat, state = _chat(page, width=350, height=760, dark=dark)
+    textarea = page.locator("textarea").first
+    textarea.fill("my draft")
+    wait_until(lambda: chat.feed._widget.value_input == "my draft", page)
+    state.apply(ev.RunStarted(run_id="r"))
+    questions = [
+        {"header": "Years", "question": "Which years?", "options": [{"label": "2022-2025"}, {"label": "2022-2026"}]},
+        {"header": "Region", "question": "Which region?", "options": [{"label": "EU"}, {"label": "US"}]},
+    ]
+    state.apply(ev.ToolCallStart(tool_call_id="q1", tool_name="ask_user_question", run_id="r"))
+    state.apply(ev.QuestionAsked(tool_call_id="q1", tool_name="ask_user_question", questions=questions, run_id="r", timestamp=1.0))
+    dock = page.locator(".pending-dock")
+    expect(dock).to_contain_text("Which years?")
+    expect(textarea).to_have_value("")
+    expect(textarea).to_have_attribute("placeholder", "Type your own answer, or pick one above")
+
+    textarea.click()
+    textarea.press("2")
+    expect(dock.locator("p.MuiTypography-body1", has_text="Which region?")).to_be_visible()
+    textarea.fill("APAC")
+    textarea.press("Enter")
+    wait_until(lambda: state.questions["q1"].status == "answered", page)
+    assert state.questions["q1"].answer_for("Years") == ["2022-2026"]
+    assert state.questions["q1"].answer_for("Region") == ["APAC"]
+    expect(textarea).to_have_value("my draft")
+
+    _ask(state, "t1", 2.0)
+    expect(textarea).to_have_value("")
+    textarea.fill("looks fine")
+    textarea.press("Escape")
+    expect(page.locator(".pending-dock-deny button")).to_be_focused()
+    textarea.click()
+    textarea.press("Control+Enter")
+    wait_until(lambda: state.approvals["t1"].status == "approved", page)
+    assert state.approvals["t1"].reason == "looks fine"
+    expect(textarea).to_have_value("my draft")

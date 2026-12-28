@@ -686,7 +686,7 @@ class _RunCapability(AbstractCapability[Any]):
                 runner._validated[ctx.tool_call_id] = validated
             policy = runner.approval_policy
             return policy is not None and policy.requires_approval(
-                tool_def.name, validated, grants=runner.state.chat_grants, scope=runner._conversation,
+                tool_def.name, validated, grants=runner.state.chat_grants, scope=runner._conversation, tool_def=tool_def,
             )
 
         return _RecordingApprovalToolset(toolset, needs_approval, runner=runner)
@@ -943,7 +943,9 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             labels=dict(rule.labels) if rule is not None and rule.labels else None,
             reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
             timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
-            grant=self.approval_policy.grant_key(call.tool_name, args, self.conversation_id) if self.approval_policy else None,
+            grant=self.approval_policy.grant_key(
+                call.tool_name, args, self.conversation_id, tool_def=self.tool_defs.get(call.tool_name),
+            ) if self.approval_policy else None,
         ))
 
     async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[ev.Event]:
@@ -1131,6 +1133,7 @@ class AgentRunner(param.Parameterized):
         self._unsubscribe = self.state.subscribe(self._on_event)
         self.state._decision_check = self._refusal
         self.state._answer_check = self._answer_refusal
+        self.state._grant_check = self._grant_valid
 
     @param.depends("run_kwargs", watch=True, on_init=True)
     def _check_run_kwargs(self):
@@ -1149,8 +1152,12 @@ class AgentRunner(param.Parameterized):
         return to_jsonable_python(validator.validate_python(dict(args)), fallback=str)
 
     def _refusal(self, request: ApprovalRequest, user: str | None, args: dict[str, Any] | None, approved: bool) -> str | None:
+        if self._own_decision:
+            return None
+        if refusal := self.state.requester_refusal(request, user):
+            return refusal
         policy = self.approval_policy
-        if policy is None or self._own_decision:
+        if policy is None:
             return None
         who = user or "This user"
         if not approved:
@@ -1163,7 +1170,19 @@ class AgentRunner(param.Parameterized):
                 return f"Invalid arguments for {request.tool_name}: {e}"
         return None if policy.can_decide(request, user, final) else f"{who} may not approve this {request.tool_name} call."
 
+    def _grant_valid(self, request: ApprovalRequest) -> bool:
+        policy = self.approval_policy
+        if policy is None:
+            return False
+        args = self._validated.get(request.tool_call_id, request.args)
+        key = policy.grant_key(request.tool_name, args, self._conversation, tool_def=self._tool_defs.get(request.tool_name))
+        return key is not None and key == request.grant
+
     def _answer_refusal(self, request: QuestionRequest, user: str | None) -> str | None:
+        if self._own_decision:
+            return None
+        if refusal := self.state.requester_refusal(request, user):
+            return refusal
         if self.can_answer is None:
             return None
         try:
@@ -1258,7 +1277,7 @@ class AgentRunner(param.Parameterized):
             stream._shown.add(call.tool_call_id)
             self.state.apply(requested)
 
-    def _apply_own_decision(self, event: ev.ApprovalResolved):
+    def _apply_own_decision(self, event: ev.ApprovalResolved | ev.QuestionAnswered):
         # Decisions the run itself made (another handler, the timeout, a dead run) are not a person's, so no approvers check.
         self._own_decision = True
         try:
@@ -1378,7 +1397,7 @@ class AgentRunner(param.Parameterized):
     def _close_questions(self, run_id: str, reason: str):
         for question in list(self.state.questions.values()):
             if question.run_id == run_id and question.status == "pending":
-                self.state.apply(ev.QuestionAnswered(
+                self._apply_own_decision(ev.QuestionAnswered(
                     tool_call_id=question.tool_call_id, cancelled=True, reason=reason, actor="run", run_id=run_id,
                 ))
 

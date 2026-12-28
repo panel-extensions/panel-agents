@@ -620,13 +620,13 @@ class RunState(param.Parameterized):
         Who may decide the approvals and answer the questions a run waits
         on, on top of the approval policy and the ``can_approve`` and
         ``can_answer`` hooks. ``"requester"``: only the person who asked
-        for the run (``RunInfo.user``). Where that run did not record who
-        asked but others in the state did, a signed-in viewer cannot
-        decide it either, only an anonymous user; a state where no run
-        records who asked, e.g. from an adapter that does not know, leaves
-        the decision to the policy and hooks as ``"anyone"`` does.
-        ``"anyone"`` delegates the decision to the policy and hooks alone,
-        e.g. where admins approve the calls of others' runs.""")
+        for the run (``RunInfo.user``), compared exactly: a run nobody
+        signed in for is decided by a user nobody signed in as, the
+        single-user case, and by no signed-in user. ``"anyone"`` delegates
+        the decision to the policy and hooks alone, e.g. where admins
+        approve the calls of others' runs or app code decides for them.
+        A runner attached to the state applies the same checks to decision
+        events applied directly.""")
 
     conversation_id = param.String(default=None, allow_None=True, doc="""
         The conversation the latest run continued (``RunStarted.conversation_id``).""")
@@ -666,6 +666,8 @@ class RunState(param.Parameterized):
         # Set by an adapter enforcing an approval policy: (request, user, args, approved) -> refusal message or None.
         self._decision_check: Callable[[ApprovalRequest, str | None, dict[str, Any] | None, bool], str | None] | None = None
         self._answer_check: Callable[[QuestionRequest, str | None], str | None] | None = None
+        # Set by a live runner: whether a grant still matches the policy, the validated arguments and the conversation.
+        self._grant_check: Callable[[ApprovalRequest], bool] | None = None
         self._decision_lock = threading.Lock()
         # Per run, the last item before the response now streaming: where a Usage event without a ModelRequestStarted places its call.
         self._response_marks: dict[str | None, Any] = {}
@@ -798,7 +800,7 @@ class RunState(param.Parameterized):
                 raise ValueError(f"The approval for {tool_call_id!r} was already {request.status}.")
             if refusal := self.requester_refusal(request, user):
                 raise PermissionError(refusal)
-            if for_chat and not (approved and request.grant is not None and (args is None or args == request.args)):
+            if for_chat and not self._grantable(request, approved, args):
                 raise ValueError(f"This {request.tool_name} call cannot be approved for the rest of the chat.")
             check = self._decision_check
             if check is not None and (refusal := check(request, user, args if approved else None, approved)):
@@ -807,6 +809,12 @@ class RunState(param.Parameterized):
                 tool_call_id=tool_call_id, approved=approved, args=args,
                 reason=reason, user=user, run_id=request.run_id, for_chat=for_chat,
             ))
+
+    def _grantable(self, request: ApprovalRequest, approved: bool, args: dict[str, Any] | None) -> bool:
+        if not (approved and request.grant is not None and (args is None or args == request.args)):
+            return False
+        check = self._grant_check
+        return check is None or check(request)
 
     def requester(self, run_id: str | None) -> str | None:
         """Who asked for the top-level run that ``run_id`` belongs to, when the app recorded it."""
@@ -821,9 +829,7 @@ class RunState(param.Parameterized):
         if requester == user:
             return None
         if requester is None:
-            if user is None or not any(run.user is not None for run in self.runs.values()):
-                return None
-            return "Nobody recorded who asked for this run, so it cannot be decided here."
+            return "Nobody signed in asked for this run, so only an anonymous user can decide it."
         return f"Waiting for {requester}"
 
     def answer_question(self, tool_call_id: str, answers: list[dict[str, Any]], user: str | None = None):
@@ -1310,12 +1316,14 @@ class RunState(param.Parameterized):
         check = self._decision_check
         if check is not None and check(request, event.user, event.args if event.approved else None, event.approved):
             return
+        if event.for_chat and not self._grantable(request, event.approved, event.args):
+            return
         request._decision = event
         request.param.update(
             status="approved" if event.approved else "denied",
             final_args=event.args if event.approved else None,
             reason=event.reason, user=event.user, actor=event.actor, resolved_at=event.timestamp,
-            for_chat=bool(event.for_chat and event.approved and request.grant is not None),
+            for_chat=bool(event.for_chat),
         )
         if request.for_chat and request.grant not in self.chat_grants:
             self.chat_grants = [*self.chat_grants, request.grant]
@@ -1355,6 +1363,9 @@ class RunState(param.Parameterized):
         request = self.questions.get(event.tool_call_id)
         # Answered once; later answers and ones that do not fit stay in the event log but change nothing.
         if request is None or request.status != "pending":
+            return
+        check = self._answer_check
+        if check is not None and check(request, event.user):
             return
         answers = []
         if not event.cancelled:

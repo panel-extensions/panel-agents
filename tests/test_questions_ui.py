@@ -84,11 +84,11 @@ def test_answer_a_question_with_free_text_in_the_chat(page):
 
     card = page.locator(".question-card")
     card.get_by_label("EU").check()
-    other = card.locator(".question-text textarea:not([aria-hidden])")
+    # The composer's box is the typed answer while the question is docked, and replaces the picked option.
+    other = page.get_by_placeholder("Type your own answer, or pick one above")
     other.fill("APAC and Oceania")
-    # A typed answer replaces the picked option.
     expect(card.get_by_label("EU")).not_to_be_checked()
-    card.get_by_role("button", name="Send answer").click()
+    other.press("Enter")
 
     wait_until(lambda: runner.state.runs and not runner.running, page)
     assert runner.state.questions["q-1"].answer_for("Region") == ["APAC and Oceania"]
@@ -108,7 +108,7 @@ def test_skip_a_question_in_the_chat(page):
 
 
 def test_the_approval_queue_lists_questions_with_approvals(page):
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ApprovalRequested(tool_call_id="a-1", tool_name="drop_table", run_id="r", args={"table": "sales"}),
@@ -132,6 +132,8 @@ def test_the_approval_queue_lists_questions_with_approvals(page):
 def test_a_refused_user_sees_the_question_read_only_in_the_chat(page):
     runner = asking_runner()
     runner.can_answer = lambda request, user: user == "ann"
+    # ann answers on behalf of the anonymous requester.
+    runner.state.decided_by = "anyone"
     chat = AgentChat(runner=runner, placeholder="Ask the agent…")
     serve_component(page, chat)
     send(page, "Build the report")

@@ -65,6 +65,7 @@ div:has(> textarea ~ div) ~ .MuiInputAdornment-positionEnd { align-self: flex-en
 """
 
 _REASON_PLACEHOLDER = "Reason (optional), sent with your decision"
+_ANSWER_PLACEHOLDER = "Type your own answer, or pick one above"
 
 
 def _margins(margin) -> tuple[int, int, int, int]:
@@ -381,11 +382,12 @@ class AgentChat(Viewer):
                 self.state, can_approve=self.can_approve, can_answer=self.can_answer, kinds=self._docked_kinds(),
                 reason_input=self._feed._widget, tool_labels=self.tool_labels,
             )
-            self._dock.param.watch(self._sync_dock, ["pending", "index", "deciding"])
+            self._dock.param.watch(self._sync_dock, ["pending", "index", "deciding", "answering"])
             self.param.watch(self._propagate_dock, ["can_approve", "can_answer", "tool_labels"])
             self.param.watch(lambda e: setattr(self._dock, "kinds", self._docked_kinds()), ["approval_factory", "question_factory"])
-            self._unsubscribe_denials = self.state.subscribe(self._on_decision)
+            self._feed._widget.param.watch(self._on_typing, "value_input")
         if not self.readonly:
+            self._unsubscribe_denials = self.state.subscribe(self._on_decision)
             self._dock_notices()
             self._feed._widget.on_action("stop", self._on_stop)
             self._model_picker = ModelPicker(
@@ -472,8 +474,7 @@ class AgentChat(Viewer):
     def cancel_queued(self, index: int | None = None):
         """Drop the waiting message at ``index``, or all of them."""
         entries = self._queued if index is None else self._queued[index:index + 1]
-        for key, _ in list(entries):
-            self._remove_queued(key)
+        self._remove_queued(*(key for key, _ in entries))
 
     def edit_queued(self, index: int):
         """
@@ -481,12 +482,14 @@ class AgentChat(Viewer):
         then changes it in place. Not while the input holds the reason of
         an approval being decided.
         """
-        if self._deciding():
+        if self._owned():
             return
         key, text = self._queued[index]
         self._editing = key
         _set_text(self._feed._widget, text)
         self._show_queued()
+        # The row edited before may now be the head, free to go.
+        self._advance()
 
     @property
     def paused(self) -> bool:
@@ -563,9 +566,23 @@ class AgentChat(Viewer):
         """Whether an approval the user may decide is docked, so the input's text is its reason."""
         return self._dock is not None and self._dock.deciding is not None
 
+    def _answering(self) -> bool:
+        """Whether questions the user may answer are docked, so the input's text is the typed answer."""
+        return self._dock is not None and self._dock.answering is not None
+
+    def _owned(self) -> bool:
+        """Whether the input's text belongs to the docked item rather than the draft."""
+        return self._deciding() or self._answering()
+
+    def _on_typing(self, event):
+        if self._answering():
+            self._dock.type_other(event.new or "")
+
     def _swap_input(self):
-        """Keep the ordinary draft and each approval's reason apart as the input changes hands."""
-        key = self._dock.deciding if self._dock is not None else None
+        """Keep the ordinary draft, each approval's reason and the typed answer apart as the input changes hands."""
+        key = None
+        if self._dock is not None:
+            key = self._dock.deciding or self._dock.answering
         if key == self._reason_for:
             return
         widget = self._feed._widget
@@ -579,12 +596,18 @@ class AgentChat(Viewer):
         if key is None:
             draft, self._draft = self._draft, None
             _set_text(widget, draft or "")
+        elif key == self._dock.answering:
+            _set_text(widget, self._dock.typed)
         else:
             _set_text(widget, self._reasons.pop(key, ""))
         self._show_queued()
 
     def _on_decision(self, event):
-        if isinstance(event, ev.ApprovalResolved) and not event.approved and event.actor is None and self._queued:
+        if not (isinstance(event, ev.ApprovalResolved) and not event.approved and event.actor is None and self._queued):
+            return
+        # Only a denial the state accepted, and only once.
+        request = self.state.approvals.get(event.tool_call_id)
+        if request is not None and getattr(request, "_decision", None) is event:
             self._pause()
 
     def _drop_cleared_queued(self, *_):
@@ -603,19 +626,27 @@ class AgentChat(Viewer):
         self._editing = None
         self._show_queued()
 
-    def _remove_queued(self, key: str):
-        self._queued = [(k, t) for k, t in self._queued if k != key]
-        if self._editing == key:
+    def _remove_queued(self, *keys: str):
+        # All at once, then one advance: sending must not start while some of the selection is still queued.
+        removed = set(keys)
+        if not removed:
+            return
+        self._queued = [(k, t) for k, t in self._queued if k not in removed]
+        if self._editing in removed:
             self._editing = None
-            if not self._deciding():
+            if self._owned():
+                # The edit waits as the saved draft while the input is the docked item's; it goes too.
+                self._draft = None
+            else:
                 _set_text(self._feed._widget, "")
-        self._notices.clear(key)
+        for key in keys:
+            self._notices.clear(key)
         if not self._queued:
             self._paused = False
         self._advance()
 
     def _show_queued(self):
-        deciding = self._deciding()
+        deciding = self._owned()
         for key, text in self._queued:
             editing = key == self._editing
             actions = []
@@ -754,6 +785,11 @@ class AgentChat(Viewer):
         text = event.new if event is not None else ""
         if not text or not text.strip():
             return
+        if self._answering():
+            # The text is the typed answer of the docked question; Enter moves on or sends the answers.
+            _set_text(self._feed._widget, text)
+            self._dock.enter(text)
+            return
         if self._deciding():
             # The text is the reason of the docked approval; sending must not swallow it.
             _set_text(self._feed._widget, text)
@@ -779,14 +815,14 @@ class AgentChat(Viewer):
         # Only sending waits for the run: a disabled input would lose its focus
         # and its text, and the user could not type the next message meanwhile.
         widget.disabled_enter = deciding or (self.state.running and not self.queue_while_running)
-        placeholder = _REASON_PLACEHOLDER if deciding else self.placeholder
+        placeholder = _REASON_PLACEHOLDER if deciding else _ANSWER_PLACEHOLDER if self._answering() else self.placeholder
         if widget.placeholder != placeholder:
             widget.placeholder = placeholder
         self._advance()
 
     def _pop_next(self, peek: bool = False) -> str | None:
         # The next waits for the run before it, for its own edit to finish and for a decision being made.
-        if self.state.running or self._paused or not self._queued or self._queued[0][0] == self._editing or self._deciding():
+        if self.state.running or self._paused or not self._queued or self._queued[0][0] == self._editing or self._owned():
             return None
         key, text = self._queued[0]
         if not peek:

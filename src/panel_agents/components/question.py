@@ -39,10 +39,11 @@ def _format_time(ts: float | None) -> str:
 class _Field:
     """The inputs answering one question: its options, and a typed answer when allowed."""
 
-    def __init__(self, question: dict[str, Any], allow_custom: bool, on_change):
+    def __init__(self, question: dict[str, Any], allow_custom: bool, on_change, own_text: bool = True):
         self.question = question
         self.header = question.get("header") or ""
         options = [o.get("label") or "" for o in question.get("options") or []]
+        self._labels = options
         self.choices = None
         if options:
             group = pmui.CheckBoxGroup if question.get("multi_select") else pmui.RadioBoxGroup
@@ -55,7 +56,10 @@ class _Field:
                 self.choices._allows_none = True
                 self.choices.value = None
         self.text = None
-        if allow_custom or not options:
+        # Without a box of its own the field takes what is typed elsewhere, e.g. the chat's composer.
+        self.typeable = allow_custom or not options
+        self.typed = ""
+        if self.typeable and own_text:
             self.text = pmui.TextAreaInput(
                 label="Your answer" if not options else "Other", placeholder="Type an answer" if not options else "Type your own answer",
                 rows=1, auto_grow=True, max_rows=6, size="small", sizing_mode="stretch_width", margin=(4, 4),
@@ -71,7 +75,18 @@ class _Field:
         # Options and a typed answer exclude each other.
         if event.new and self.text is not None and self.text.value_input:
             self._set_text("")
-        self._on_change()
+        if event.new and self.typed:
+            self.typed = ""
+        self._on_change(self, bool(event.new))
+
+    def set_typed(self, text: str):
+        """The answer typed outside the field, which replaces any picked option."""
+        if not self.typeable or text == self.typed:
+            return
+        self.typed = text
+        if text and self.choices is not None and self.choices.value:
+            self.choices.value = [] if isinstance(self.choices.value, list) else None
+        self._on_change(self, False)
 
     def _set_text(self, text: str):
         with edit_readonly(self.text):
@@ -80,18 +95,22 @@ class _Field:
     def _typed(self, event):
         if event.new and self.choices is not None and self.choices.value:
             self.choices.value = [] if isinstance(self.choices.value, list) else None
-        self._on_change()
+        self._on_change(self, False)
+
+    @property
+    def options(self) -> list[str]:
+        return list(self._labels)
 
     @property
     def answer(self) -> dict[str, Any] | None:
-        typed = (self.text.value_input or "").strip() if self.text is not None else ""
+        typed = ((self.text.value_input or "") if self.text is not None else self.typed).strip()
         if typed:
             return {"header": self.header, "custom_answer": typed}
         value = self.choices.value if self.choices is not None else None
         selected = list(value) if isinstance(value, list) else ([value] if value else [])
         return {"header": self.header, "selected": selected} if selected else None
 
-    def view(self, numbered: bool) -> pmui.Column:
+    def view(self, numbered: bool, numbered_options: bool = False) -> pmui.Column:
         items = []
         if numbered and self.header:
             items.append(_plain_typography(self.header, variant="overline", color="text.secondary", margin=(0, 4)))
@@ -100,6 +119,8 @@ class _Field:
             sx={"whiteSpace": "pre-wrap", "overflowWrap": "anywhere"},
         ))
         if self.choices is not None:
+            if numbered_options:
+                self.choices.options = {f"{i}. {o}" if i < 10 else o: o for i, o in enumerate(self.options, 1)}
             items.append(self.choices)
             details = [o for o in self.question.get("options") or [] if o.get("description")]
             if details:
@@ -151,6 +172,12 @@ class QuestionCard(Viewer):
     question_index = param.Integer(default=0, bounds=(0, None), doc="""
         The question shown when ``one_at_a_time`` is set.""")
 
+    composer_text = param.Boolean(default=False, constant=True, doc="""
+        Whether the typed answer ("Other") of the question shown comes from
+        a box outside the card, e.g. the chat's composer, through
+        ``type_current``, rather than from a box per question. Options are
+        then numbered for picking with the 1-9 keys.""")
+
     readonly = param.Boolean(default=False, constant=True, doc="""
         Whether pending questions are shown without the inputs answering
         them, e.g. in a view of the run rather than the chat.""")
@@ -175,7 +202,11 @@ class QuestionCard(Viewer):
             params["state"] = state
         super().__init__(**params)
         questions = self.request.questions
-        self._fields = [_Field(q, self.allow_custom, self._update_controls) for q in questions]
+        self._fields = [_Field(q, self.allow_custom, self._on_field_change, own_text=not self.composer_text) for q in questions]
+        # Set by a host showing the card among others: whether the card is the one shown, so a late click elsewhere is refused.
+        self._active = None
+        # Set by a host owning the typed answer's box: called with the text that box should show.
+        self.on_typed = None
         self._send = pmui.Button(
             label="Send answer" if len(questions) < 2 else "Send answers", color="primary", variant="contained",
             size="small", disable_elevation=True, margin=(4, 4), on_click=lambda e: self.submit(), sx={"whiteSpace": "nowrap"},
@@ -185,13 +216,16 @@ class QuestionCard(Viewer):
             label="Skip", color="primary", variant="text", size="small", margin=(4, 4),
             on_click=lambda e: self.cancel(), css_classes=["question-skip"],
         )
-        self._back = pmui.Button(
+        self._back = pn.ui.Button(
             label="Back", variant="text", size="small", margin=(4, 4), css_classes=["question-back"],
             on_click=lambda e: self.step(-1),
         )
-        self._next = pmui.Button(
+        self._next = pn.ui.Button(
             label="Next", color="primary", variant="contained", size="small", disable_elevation=True, margin=(4, 4),
             on_click=lambda e: self.step(1), css_classes=["question-next"],
+        )
+        self._step_count = pn.ui.Typography(
+            "", variant="caption", color="text.secondary", margin=(4, 4), css_classes=["question-step-count"],
         )
         self._views: list = []
         self._error = pmui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(4, 4))
@@ -252,6 +286,48 @@ class QuestionCard(Viewer):
     def _field(self, header: str) -> _Field:
         return next(f for f in self._fields if f.header == header)
 
+    @property
+    def current_field(self) -> _Field:
+        return self._fields[min(self.question_index, len(self._fields) - 1)] if self._stepped() else self._fields[0]
+
+    def type_current(self, text: str):
+        """Take ``text`` as the typed answer of the question shown, see ``composer_text``."""
+        if self._fields:
+            self.current_field.set_typed(text)
+
+    def pick_index(self, number: int) -> bool:
+        """Pick (or for several-choice questions toggle) option ``number``, counting from 1, of the question shown."""
+        if not self._fields:
+            return False
+        field = self.current_field
+        if field.choices is None or not 1 <= number <= len(field.options):
+            return False
+        label = field.options[number - 1]
+        if field.question.get("multi_select"):
+            value = list(field.choices.value or [])
+            field.choices.value = [v for v in value if v != label] if label in value else [*value, label]
+        else:
+            field.choices.value = label
+        return True
+
+    def advance(self) -> bool:
+        """What Enter does: show the next question once the one shown is answered, or send on the last."""
+        if self._stepped() and self.question_index < len(self._fields) - 1:
+            if self.current_field.answer is None:
+                return False
+            self.step(1)
+            return True
+        return self.submit()
+
+    def _on_field_change(self, field: _Field, picked: bool):
+        self._update_controls()
+        if picked and self.on_typed is not None and field is self.current_field:
+            self.on_typed(field.typed)
+        # A single-choice pick answers the question, so the next one follows.
+        if (picked and self._stepped() and field is self.current_field and not field.question.get("multi_select")
+                and self.question_index < len(self._fields) - 1):
+            self.step(1)
+
     def _update_controls(self):
         answers = self.answers
         self._send.disabled = any(a is None for a in answers)
@@ -261,10 +337,11 @@ class QuestionCard(Viewer):
             self._next.param.update(visible=not last, disabled=answers[index] is None)
             self._back.visible = index > 0
             self._send.visible = last
+            self._step_count.param.update(object=f"{index + 1} of {len(answers)}", visible=True)
             for i, view in enumerate(self._views):
                 view.visible = i == index
         else:
-            self._next.visible = self._back.visible = False
+            self._next.visible = self._back.visible = self._step_count.visible = False
 
     def _stepped(self) -> bool:
         return self.one_at_a_time and len(self._fields) > 1
@@ -277,9 +354,19 @@ class QuestionCard(Viewer):
     @param.depends("question_index", watch=True)
     def _on_question_index(self):
         self._update_controls()
+        if self.on_typed is not None:
+            self.on_typed(self.current_field.typed)
+
+    def _shown(self) -> bool:
+        if self._active is None or self._active():
+            return True
+        self.error = "These questions are no longer shown here."
+        return False
 
     def submit(self) -> bool:
         """Send the answers to the agent. Returns whether they were accepted."""
+        if not self._shown():
+            return False
         answers = self.answers
         if any(a is None for a in answers):
             self.error = "Answer every question first, or skip."
@@ -297,6 +384,8 @@ class QuestionCard(Viewer):
 
     def cancel(self) -> bool:
         """Decline to answer; the agent is told the person skipped the questions."""
+        if not self._shown():
+            return False
         if not self.permitted:
             self.error = self._refusal_text()
             return False
@@ -345,11 +434,11 @@ class QuestionCard(Viewer):
         else:
             if permitted and self._form is None:
                 numbered = len(self._fields) > 1
-                actions = pmui.Row(
-                    pn.Spacer(sizing_mode="stretch_width"), self._skip, self._back, self._next, self._send,
-                    sizing_mode="stretch_width", margin=0,
+                actions = pn.ui.Row(
+                    self._step_count, pn.ui.Spacer(sizing_mode="stretch_width"), self._skip, self._back, self._next, self._send,
+                    sizing_mode="stretch_width", margin=0, align="center",
                 )
-                self._views = [f.view(numbered) for f in self._fields]
+                self._views = [f.view(numbered, self.composer_text) for f in self._fields]
                 self._form = pmui.Column(
                     *([self._title] if self.show_title else []), *self._views, self._error, actions,
                     sizing_mode="stretch_width", margin=0,

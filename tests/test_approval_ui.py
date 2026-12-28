@@ -20,7 +20,7 @@ class RunQuery(BaseModel):
 
 
 def test_edit_argument_then_approve(page):
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ApprovalRequested(
@@ -49,7 +49,7 @@ def test_edit_argument_then_approve(page):
 
 
 def _labelled_state():
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ApprovalRequested(tool_call_id="step-2", tool_name="plan_step", run_id="r", args={"question": "Revenue by region"}, labels={"deny": "Remove", "denied": "Removed"}),
@@ -79,7 +79,7 @@ def test_plan_step_and_default_labels(page):
 
 
 def test_plan_labels_on_batch_actions(page):
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     plan = {"deny": "Remove", "denied": "Removed"}
     state.apply_many([
         ev.RunStarted(run_id="r"),
@@ -100,7 +100,7 @@ class Step(BaseModel):
 
 @pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
 def test_form_and_reason_inputs_share_edges(page, dark):
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ApprovalRequested(tool_call_id="s1", tool_name="plan_step", run_id="r", args={"question": "Revenue by region?"}, schema=Step.model_json_schema()),
@@ -125,7 +125,7 @@ def test_form_and_reason_inputs_share_edges(page, dark):
 
 
 def test_disabled_edit_toggle_has_no_border(page):
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ApprovalRequested(tool_call_id="s1", tool_name="plan_step", run_id="r", args={"question": "Revenue by region?"}, schema=Step.model_json_schema()),
@@ -140,7 +140,7 @@ def test_disabled_edit_toggle_has_no_border(page):
 def test_embedded_approval_keeps_edit_right_aligned_beside_description(page):
     from panel_agents.components.tool_call import ToolCallCard
 
-    state = RunState(flush_interval=0)
+    state = RunState(flush_interval=0, decided_by="anyone")
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ToolCallStart(tool_call_id="t1", tool_name="filter_regions", run_id="r"),
