@@ -616,9 +616,11 @@ def test_step_list_log_copies_code_separately_from_details(page):
 
     page.get_by_role("button", name="Ran a query").click()
     page.get_by_role("button", name="Copy SQL").click()
-    wait_until(lambda: page.evaluate("navigator.clipboard.readText()") == "SELECT 1", page)
+    # Chromium on Windows reads clipboard text back with CRLF line endings.
+    clipboard = lambda: page.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n")
+    wait_until(lambda: clipboard() == "SELECT 1", page)
     page.get_by_role("button", name="Copy details").click()
-    wait_until(lambda: page.evaluate("navigator.clipboard.readText()") == "run_sql\ntable: turbines", page)
+    wait_until(lambda: clipboard() == "run_sql\ntable: turbines", page)
 
 
 @pytest.mark.parametrize("width", [360, 390])
