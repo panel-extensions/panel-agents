@@ -601,6 +601,10 @@ class RunState(param.Parameterized):
 
     pending_questions = param.List(default=[], item_type=QuestionRequest)
 
+    generation = param.Integer(default=0, constant=True, doc="""
+        Counts the calls to ``reset``, which starts another conversation: what
+        waited for the one before, such as queued follow-ups, watches it and is dropped.""")
+
     agent_state = param.Dict(default={}, doc="Shared state synchronized with the agent.")
 
     artifacts = param.ClassSelector(class_=ArtifactStore)
@@ -671,6 +675,9 @@ class RunState(param.Parameterized):
         return lambda: self._subscribers.remove(callback)
 
     def reset(self):
+        # Announced first, so nothing waiting for the old conversation is sent once ``running`` drops below.
+        with param.edit_constant(self):
+            self.generation += 1
         self._events.clear()
         self._dropped = 0
         self._buffers.clear()

@@ -423,7 +423,7 @@ def test_the_user_placement_and_message_params_reach_every_message():
     cells = next(m for m in objects if is_cells(m))
     mine, reply = objects[0], messages(chat)[-1]
     assert {id(m) for m in (group, approval, cells, reply)} <= {id(m) for m in objects}
-    assert chat.view_for(state.tool_calls["c3"])._approval.visible
+    assert "Waits for your OK" in chat.view_for(state.tool_calls["c3"])._header.object
     assert all(m.show_avatar is False and m.show_user is False for m in objects)
     assert (mine.user, mine.placement) == ("You", "right")
     assert all(m.placement == "left" for m in objects[1:])

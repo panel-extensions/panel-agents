@@ -9,6 +9,7 @@ from .guardrail import GuardrailLog
 from .model_call import ModelCallCard
 from .model_picker import ModelChoice, ModelPicker
 from .notice_stack import NoticeStack
+from .pending_dock import PendingDock
 from .question import QuestionCard, question_factory
 from .renderers import register_renderer, render
 from .snackbar import Snackbar
@@ -36,6 +37,7 @@ __all__ = [
     "Notice",
     "NoticeAction",
     "NoticeStack",
+    "PendingDock",
     "QuestionCard",
     "RunTrace",
     "SchemaForm",

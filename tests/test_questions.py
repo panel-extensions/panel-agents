@@ -452,8 +452,9 @@ def test_chat_keeps_questions_unfolded_and_readonly_chats_do_not_answer():
 
     state = asked_state()
     chat = AgentChat(state)
-    card = chat.view_for(state.tool_calls["q-1"])
-    assert not card._question_card.readonly
+    assert chat.pending_dock.card.request is state.questions["q-1"] and not chat.pending_dock.card.readonly
+    timeline = AgentChat(state, dock_pending=False)
+    assert not timeline.view_for(state.tool_calls["q-1"])._question_card.readonly
     state.answer_question("q-1", ANSWERS)
     state.apply(ev.ToolCallResult(tool_call_id="q-1", content={}, run_id="r"))
     assert not chat._foldable(state.tool_calls["q-1"])
@@ -544,8 +545,9 @@ def test_can_answer_shows_the_questions_read_only_to_refused_users():
     runner.state.apply_many(asked_state().events)
     runner.can_answer = only_ann
     chat = AgentChat(runner=runner, user="bob")
-    question_card = chat.view_for(runner.state.tool_calls["q-1"])._question_card
-    assert question_card.can_answer is only_ann
+    assert chat.pending_dock.can_answer is only_ann and not chat.pending_dock.permitted
+    timeline = AgentChat(runner=runner, user="bob", dock_pending=False)
+    assert timeline.view_for(runner.state.tool_calls["q-1"])._question_card.can_answer is only_ann
     drawer = AgentDrawer(runner)
     assert drawer.can_answer is only_ann and drawer._approvals.can_answer is only_ann
     runner.can_answer = None

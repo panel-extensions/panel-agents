@@ -217,6 +217,20 @@ The stack follows a few fixed rules, so notices from different parts of an app l
 
 `on_action(payload)` and `on_dismiss(payload)` on `show` run for that notice; `notices.on_action(callback)` sees every click and dismissal.
 
-With `queue_while_running=True` a question sent while an answer runs waits as a "Next: …" row, whose × cancels it, and is sent when the run ends.
+With `queue_while_running=True` questions sent while an answer runs wait in order as "Next: …" rows. Edit puts one back in the input, where sending changes it in place, and × removes it; they are sent one run at a time once the answer ends.
+
+## Approvals and questions in the composer
+
+What a run waits on, a held tool call or a clarifying question, is decided in a `PendingDock` on top of the chat's input, so it cannot scroll out of view. The dock shows the oldest item with a "1 of N" stepper when several wait; an approval shows what the call does and its arguments (editable) above Deny and Approve, and the input's text becomes the reason sent with the decision. The tool call keeps one line in the timeline: what it waits for while pending, and once settled the outcome, who decided and when. A call the run closed when it stopped reads "Not decided".
+
+```python
+from panel_agents import AgentChat, ApprovalPolicy
+from panel_agents.adapters.pydantic_ai import AgentRunner
+
+runner = AgentRunner(agent, approval_policy=ApprovalPolicy(["post_message", "delete_*"]))
+chat = AgentChat(runner=runner, tool_labels={"post_message": "Post to Slack"})
+```
+
+Who may decide follows the runner's approval policy and the chat's `can_approve` and `can_answer` hooks, as in the cards; anyone else sees the docked item without its controls. A custom or None `approval_factory` or `question_factory` keeps those items inside the tool calls, and `dock_pending=False` keeps them all there.
 
 An `AgentDrawer` floats the same notices at the bottom centre of the page while it is closed. For a page with no chat on screen, place a stack yourself with `NoticeStack(placement="detached")`, or one that follows another with `NoticeStack(source=chat.notices, placement="detached")`.

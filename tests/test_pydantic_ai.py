@@ -723,6 +723,23 @@ def test_sql_fixture_matches_agent():
     assert live == recorded
 
 
+
+async def test_a_stopped_run_closes_its_approvals_as_not_decided():
+    from panel_agents.components.pending_dock import decision_record
+
+    runner = make_runner(approval_agent())
+
+    def callback(event):
+        if isinstance(event, ev.ApprovalRequested):
+            asyncio.get_running_loop().call_soon(runner.cancel)
+
+    runner.state.subscribe(callback)
+    await runner.run("Clean up")
+
+    request = runner.state.approvals["call-1"]
+    assert (request.status, request.actor, request.user) == ("denied", "run", None)
+    assert decision_record(request).verdict == "Not decided"
+
 if __name__ == "__main__":
     # Regenerate the shared fixture: python -m tests.test_pydantic_ai
     FIXTURE.parent.mkdir(exist_ok=True)

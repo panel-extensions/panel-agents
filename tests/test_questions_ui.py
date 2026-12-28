@@ -72,8 +72,8 @@ def test_answer_a_question_by_choice_in_the_chat(page):
     request = runner.state.questions["q-1"]
     assert (request.status, request.answer_for("Region")) == ("answered", ["US"])
     expect(page.get_by_text("Answer: US")).to_be_visible()
-    expect(card.locator(".question-answer")).to_have_text("US")
-    expect(card.get_by_text("Answered")).to_be_visible()
+    expect(card).to_have_count(0)
+    expect(page.locator(".tool-call-card", has_text="Asked")).to_contain_text("Region → US")
     assert len(runner.state.runs) == 1
 
 
@@ -84,11 +84,11 @@ def test_answer_a_question_with_free_text_in_the_chat(page):
 
     card = page.locator(".question-card")
     card.get_by_label("EU").check()
-    other = card.locator(".question-text textarea:not([aria-hidden])")
+    # The composer's box is the typed answer while the question is docked, and replaces the picked option.
+    other = page.get_by_placeholder("Type your own answer, or pick one above")
     other.fill("APAC and Oceania")
-    # A typed answer replaces the picked option.
     expect(card.get_by_label("EU")).not_to_be_checked()
-    card.get_by_role("button", name="Send answer").click()
+    other.press("Enter")
 
     wait_until(lambda: runner.state.runs and not runner.running, page)
     assert runner.state.questions["q-1"].answer_for("Region") == ["APAC and Oceania"]
@@ -104,7 +104,7 @@ def test_skip_a_question_in_the_chat(page):
     wait_until(lambda: runner.state.runs and not runner.running, page)
     assert runner.state.questions["q-1"].status == "cancelled"
     expect(page.get_by_text(f"Answer: {DECLINED}")).to_be_visible()
-    expect(page.locator(".question-card").get_by_text("Skipped")).to_be_visible()
+    expect(page.locator(".tool-call-card", has_text="Skipped")).to_have_count(1)
 
 
 def test_the_approval_queue_lists_questions_with_approvals(page):
@@ -145,4 +145,4 @@ def test_a_refused_user_sees_the_question_read_only_in_the_chat(page):
 
     runner.state.answer_question("q-1", [{"header": "Region", "selected": ["EU"]}], user="ann")
     wait_until(lambda: runner.state.runs and not runner.running, page)
-    expect(card.locator(".question-answer")).to_have_text("EU")
+    expect(page.locator(".tool-call-card", has_text="Asked")).to_contain_text("Region → EU")

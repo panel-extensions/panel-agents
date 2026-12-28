@@ -1378,7 +1378,8 @@ class AgentRunner(param.Parameterized):
         for request in list(self.state.pending_approvals):
             if request.run_id == stream.run_id:
                 self._apply_own_decision(ev.ApprovalResolved(
-                    tool_call_id=request.tool_call_id, approved=False, reason=error.message, run_id=stream.run_id,
+                    tool_call_id=request.tool_call_id, approved=False, reason=error.message, actor="run",
+                    run_id=stream.run_id,
                 ))
         self._close_questions(stream.run_id, error.message)
         request = self._capability.failed_request() if self._capability is not None else None

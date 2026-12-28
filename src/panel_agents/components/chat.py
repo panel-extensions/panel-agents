@@ -5,6 +5,7 @@ Chat view of a RunState timeline: messages, thinking and tool calls.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import inspect
 import json
 import re
@@ -16,8 +17,10 @@ import panel as pn
 import panel_material_ui as pmui
 import param
 from panel.io.state import set_curdoc
+from panel.util import edit_readonly
 from panel.viewable import Viewer
 
+from .. import events as ev
 from ..actions import ActionRegistry
 from ..artifacts.model import Artifact, root_run_id
 from ..security import _escape_markdown, untrusted_markdown
@@ -31,9 +34,10 @@ from .guardrail import guardrail_severity, guardrail_summary
 from .model_call import USAGE_CSS, ModelCallCard, usage_summary, usage_tooltip
 from .model_picker import ModelPicker
 from .notice_stack import NoticeStack
+from .pending_dock import PendingDock
 from .question import QuestionCard
 from .question import question_factory as default_question_factory
-from .step_list import Notice
+from .step_list import Notice, NoticeAction
 from .tool_call import ToolCallCard, _format_duration
 
 _Step = ToolCallState | ModelCallState
@@ -60,6 +64,9 @@ div:has(> textarea ~ div) ~ .MuiInputAdornment-positionEnd { align-self: flex-en
   border-top-left-radius: 0; border-top-right-radius: 0;
 }
 """
+
+_REASON_PLACEHOLDER = "Reason (optional), sent with your decision"
+_ANSWER_PLACEHOLDER = "Type your own answer, or pick one above"
 
 
 def _margins(margin) -> tuple[int, int, int, int]:
@@ -299,10 +306,23 @@ class AgentChat(Viewer):
         models are set up, see ``ModelPicker.actions``.""")
 
     queue_while_running = param.Boolean(default=False, doc="""
-        Whether a message sent while a run is going waits as the next
-        question rather than being refused. It shows as a "Next: …" row in
-        the ``notices`` stack, whose × cancels it, and is sent once the run
-        ends. A later message replaces it.""")
+        Whether messages sent while a run is going wait their turn rather
+        than being refused. Each shows as a "Next: …" row in the
+        ``notices`` stack, whose Edit puts it back in the input to change
+        in place and whose × removes it; they are sent in order once the
+        run ends.""")
+
+    dock_pending = param.Boolean(default=True, constant=True, doc="""
+        Whether the approvals and questions the run waits on are decided in
+        a ``PendingDock`` on top of the input, one at a time, rather than
+        inside their tool call cards. The timeline then keeps one line per
+        call, pointing at the dock while it waits and recording the
+        decision once made. While an approval waits, the input's text is
+        the reason sent with the decision; what was typed before comes
+        back afterwards. Approvals stay in their cards when ``approval_factory`` is not
+        the default one, and questions when ``question_factory`` is not,
+        so a custom or None factory keeps working. A readonly chat has no
+        input and keeps them in the timeline.""")
 
     mentions = param.List(default=[], item_type=Mention, doc="""
         What the next message is about, e.g. an item a person handed over
@@ -344,9 +364,34 @@ class AgentChat(Viewer):
             )
         self._model_picker: ModelPicker | None = None
         self._notices = NoticeStack()
-        self._queued: str | None = None
+        # Messages waiting for the run to end, in order, as (notice id, text).
+        self._queued: list[tuple[str, str]] = []
+        self._queue_seq = 0
+        self._editing: str | None = None
+        # Stop, or denying a call, holds the follow-ups until the person sends them on.
+        self._paused = False
+        self._dispatching = False
+        # Bumped when the state is reset: a drain started in the conversation before sends nothing more.
+        self._epoch = 0
+        # The input's text belongs to the ordinary draft or to the docked approval being decided.
+        self._draft: str | None = None
+        self._reasons: dict[str, str] = {}
+        self._reason_for: str | None = None
+        self._reason_card: Any = None
         self._notices.param.watch(self._drop_cleared_queued, "items")
+        self._dock: PendingDock | None = None
+        if not self.readonly and self.dock_pending:
+            self._dock = PendingDock(
+                self.state, can_approve=self.can_approve, can_answer=self.can_answer, kinds=self._docked_kinds(),
+                reason_input=self._feed._widget, tool_labels=self.tool_labels,
+            )
+            self._dock.param.watch(self._sync_dock, ["pending", "index", "deciding", "answering"])
+            self.param.watch(self._propagate_dock, ["can_approve", "can_answer", "tool_labels"])
+            self.param.watch(lambda e: setattr(self._dock, "kinds", self._docked_kinds()), ["approval_factory", "question_factory"])
+            self._feed._widget.param.watch(self._on_typing, "value_input")
         if not self.readonly:
+            self._unsubscribe_denials = self.state.subscribe(self._on_decision)
+            self.state.param.watch(self._forget_queue, "generation")
             self._dock_notices()
             self._feed._widget.on_action("stop", self._on_stop)
             self._model_picker = ModelPicker(
@@ -421,49 +466,234 @@ class AgentChat(Viewer):
         return self._notices
 
     @property
-    def queued(self) -> str | None:
-        """The message waiting to be sent once the current run ends, see ``queue_while_running``."""
-        return self._queued
+    def pending_dock(self) -> PendingDock | None:
+        """The ``PendingDock`` on top of the input; None for a readonly chat or without ``dock_pending``."""
+        return self._dock
 
-    def cancel_queued(self):
-        """Drop the message waiting to be sent, if any."""
-        self._set_queued(None)
+    @property
+    def queued(self) -> list[str]:
+        """The messages waiting to be sent once the current run ends, in order, see ``queue_while_running``."""
+        return [text for _, text in self._queued]
+
+    def cancel_queued(self, index: int | None = None):
+        """Drop the waiting message at ``index``, or all of them."""
+        entries = self._queued if index is None else self._queued[index:index + 1]
+        self._remove_queued(*(key for key, _ in entries))
+
+    def edit_queued(self, index: int):
+        """
+        Put the waiting message at ``index`` back in the input; sending it
+        then changes it in place. Not while the input holds the reason of
+        an approval being decided.
+        """
+        if self._owned():
+            return
+        key, text = self._queued[index]
+        self._editing = key
+        _set_text(self._feed._widget, text)
+        self._show_queued()
+        # The row edited before may now be the head, free to go.
+        self._advance()
+
+    @property
+    def paused(self) -> bool:
+        """Whether the waiting messages are held after Stop or a denial until ``resume_queued()``."""
+        return self._paused
+
+    def resume_queued(self):
+        """Send the waiting messages on, in order, after Stop or a denial held them."""
+        self._paused = False
+        self._show_queued()
+        self._advance()
+
+    def _pause(self):
+        self._paused = True
+        self._show_queued()
 
     def _dock_notices(self):
         # Around the input's row rather than inside it: the feed's active_widget is that row's first object.
         row = self._feed._input_layout
         # Exactly as wide as the input and down to its top border, which then closes the stack's last row.
         top, right, _, left = _margins(self._feed._widget.margin)
+        self._input_top = top
         self._notices.margin = (0, right, 0, left)
         self._notices.styles = {"z-index": "1", "margin-bottom": f"{-top}px"}
         self._notices.param.watch(self._sync_notice_join, "items")
+        if self._dock is not None:
+            self._dock.__panel__().param.update(
+                margin=(0, right, 0, left), styles={"z-index": "1", "margin-bottom": f"{-top}px", "position": "relative"},
+            )
         # The column centres the input now; an auto inline margin would shrink the row to its content.
         row.styles = {**row.styles, "margin-inline": "0", "position": "relative", "z-index": "2"}
         self._feed._input_container.objects = [
             pmui.Column(
-                self._notices, row, sizing_mode="stretch_width", margin=0, max_width=row.max_width,
+                *(o for o in (self._notices, self._dock, row) if o is not None), sizing_mode="stretch_width", margin=0, max_width=row.max_width,
                 styles={"margin-inline": "auto"}, css_classes=["agent-chat-composer"],
             )
         ]
+        self._sync_dock()
 
     def _sync_notice_join(self, *_):
         widget = self._feed._widget
+        joined = bool(self._notices.items) or (self._dock is not None and bool(self._dock.pending))
         classes = [c for c in widget.css_classes if c != "agent-chat-noticed"]
-        widget.css_classes = [*classes, "agent-chat-noticed"] if self._notices.items else classes
+        widget.css_classes = [*classes, "agent-chat-noticed"] if joined else classes
+        if self._dock is not None:
+            docked = bool(self._dock.pending)
+            # The stack closes on the dock's top border instead of the input's while the dock shows.
+            self._notices.styles = {**self._notices.styles, "margin-bottom": "0px" if docked else f"{-self._input_top}px"}
+            radius = "0" if self._notices.items else "14px 14px 0 0"
+            self._dock.__panel__().sx = {
+                "padding": "8px 12px 6px 12px", "borderRadius": radius, "borderBottom": 0,
+                "borderTop": "3px solid", "borderTopColor": "warning.main", "backgroundColor": "background.paper",
+            }
+
+    def _propagate_dock(self, *events):
+        self._dock.param.update({e.name: e.new for e in events})
+
+    def _docked_kinds(self) -> list[str]:
+        if self.readonly or not self.dock_pending:
+            return []
+        return [
+            kind for kind, factory, default in (
+                ("approval", self.approval_factory, default_approval_factory),
+                ("question", self.question_factory, default_question_factory),
+            ) if factory is default
+        ]
+
+    def _sync_dock(self, *_):
+        self._swap_input()
+        self._sync_notice_join()
+        self._update_running()
+
+    def _deciding(self) -> bool:
+        """Whether an approval the user may decide is docked, so the input's text is its reason."""
+        return self._dock is not None and self._dock.deciding is not None
+
+    def _answering(self) -> bool:
+        """Whether questions the user may answer are docked, so the input's text is the typed answer."""
+        return self._dock is not None and self._dock.answering is not None
+
+    def _owned(self) -> bool:
+        """Whether the input's text belongs to the docked item rather than the draft."""
+        return self._deciding() or self._answering()
+
+    def _on_typing(self, event):
+        if self._answering():
+            self._dock.type_other(event.new or "")
+
+    def _swap_input(self):
+        """Keep the ordinary draft, each approval's reason and the typed answer apart as the input changes hands."""
+        key = card = None
+        if self._dock is not None:
+            key = self._dock.deciding or self._dock.answering
+            card = self._dock.card if key is not None else None
+        if key == self._reason_for:
+            # The same question with a rebuilt card: the box follows the card's typed answer.
+            if key is not None and card is not self._reason_card and key == self._dock.answering:
+                _set_text(self._feed._widget, self._dock.typed)
+            self._reason_card = card
+            return
+        self._reason_card = card
+        widget = self._feed._widget
+        text = widget.value_input or ""
+        if self._reason_for is None:
+            self._draft = text
+        elif self._reason_for in self.state.approvals and self.state.approvals[self._reason_for].status == "pending":
+            self._reasons[self._reason_for] = text
+        self._reasons = {k: v for k, v in self._reasons.items() if k in self.state.approvals and self.state.approvals[k].status == "pending"}
+        self._reason_for = key
+        if key is None:
+            draft, self._draft = self._draft, None
+            _set_text(widget, draft or "")
+        elif key == self._dock.answering:
+            _set_text(widget, self._dock.typed)
+        else:
+            _set_text(widget, self._reasons.pop(key, ""))
+        self._show_queued()
+
+    def _on_decision(self, event):
+        if not (isinstance(event, ev.ApprovalResolved) and not event.approved and event.actor is None and self._queued):
+            return
+        # Only a denial the state accepted, and only once.
+        request = self.state.approvals.get(event.tool_call_id)
+        if request is not None and getattr(request, "_decision", None) is event:
+            self._pause()
 
     def _drop_cleared_queued(self, *_):
-        if self._queued is not None and _QUEUED_ID not in self._notices:
-            self._queued = None
+        # A row cleared through the notices goes the way a dismissed one does.
+        self._remove_queued(*(key for key, _ in self._queued if key not in self._notices))
 
-    def _set_queued(self, text: str | None):
-        self._queued = text
-        if text is None:
-            self._notices.clear(_QUEUED_ID)
+    def _forget_queue(self, *_):
+        """Drop what waits for the conversation the state was reset from: queued rows, their edit and the pause."""
+        self._epoch += 1
+        keys = [key for key, _ in self._queued]
+        editing = self._editing is not None
+        self._queued, self._editing, self._paused = [], None, False
+        if editing:
+            if self._owned():
+                self._draft = None
+            else:
+                _set_text(self._feed._widget, "")
+        for key in keys:
+            self._notices.clear(key)
+
+    def _queue(self, text: str):
+        if self._editing is not None and any(key == self._editing for key, _ in self._queued):
+            self._queued = [(key, text if key == self._editing else old) for key, old in self._queued]
+        else:
+            self._queue_seq += 1
+            self._queued = [*self._queued, (f"{_QUEUED_ID}-{self._queue_seq}", text)]
+        self._editing = None
+        self._show_queued()
+
+    def _remove_queued(self, *keys: str):
+        # All at once, then one advance: sending must not start while some of the selection is still queued.
+        removed = set(keys)
+        if not removed:
             return
-        self._notices.show(
-            _QUEUED_ID, Notice(title=f"Next: {text}", icon="schedule"), group="needs_you",
-            on_dismiss=lambda payload: self._set_queued(None),
-        )
+        self._queued = [(k, t) for k, t in self._queued if k not in removed]
+        if self._editing in removed:
+            self._editing = None
+            if self._owned():
+                # The edit waits as the saved draft while the input is the docked item's; it goes too.
+                self._draft = None
+            else:
+                _set_text(self._feed._widget, "")
+        for key in keys:
+            self._notices.clear(key)
+        if not self._queued:
+            self._paused = False
+        self._advance()
+
+    def _show_queued(self):
+        deciding = self._owned()
+        for key, text in self._queued:
+            editing = key == self._editing
+            actions = []
+            if self._paused and not editing:
+                actions.append(NoticeAction(label="Send", icon="send", variant="text"))
+            if not editing and not deciding:
+                actions.append(NoticeAction(label="Edit", icon="edit", variant="text"))
+            if editing:
+                title, icon = f"Editing: {text}", "edit"
+            elif self._paused:
+                title, icon = f"Paused: {text}", "pause"
+            else:
+                title, icon = f"Next: {text}", "schedule"
+            self._notices.show(
+                key, Notice(title=title, icon=icon, actions=tuple(actions)), group="needs_you",
+                on_action=lambda payload, k=key: self._on_queued_action(k, payload.get("label")),
+                on_dismiss=lambda payload, k=key: self._remove_queued(k),
+            )
+
+    def _on_queued_action(self, key: str, label: str | None = None):
+        if label == "Send":
+            self.resume_queued()
+            return
+        index = next((i for i, (k, _) in enumerate(self._queued) if k == key), None)
+        if index is not None:
+            self.edit_queued(index)
 
     @property
     def cells(self) -> dict[str, ArtifactCell]:
@@ -532,13 +762,45 @@ class AgentChat(Viewer):
             return
         if self.state.running and not (self.queue_while_running and not self.readonly):
             return
+        if self._editing is not None:
+            self._queue(text)
+            await self._run_next()
+            return
         if self.mentions and not self.readonly:
             text = " ".join([*dict.fromkeys(mention.written for mention in self.mentions), text])
             self.mentions = []
         if self.state.running:
-            self._set_queued(text)
+            self._queue(text)
+            return
+        if self._dispatching or (self._queued and not self._paused):
+            # Behind what is already waiting or being sent, e.g. while a callback that sets no run is still busy.
+            self._queue(text)
+            await self._run_next()
             return
         await self._dispatch(text)
+
+    async def _run_next(self, epoch: int | None = None):
+        # One at a time: a callback that never starts a run still sends the next once it returns.
+        epoch = self._epoch if epoch is None else epoch
+        drained = False
+        try:
+            while not self._dispatching and epoch == self._epoch and (text := self._pop_next()) is not None:
+                self._dispatching = True
+                try:
+                    await self._dispatch(text)
+                finally:
+                    self._dispatching = False
+            drained = True
+        finally:
+            # A reset during the send leaves this drain behind, even when the old send failed or was cancelled; what
+            # the new conversation queued meanwhile goes next.
+            if drained or epoch != self._epoch:
+                self._advance()
+
+    def _advance(self):
+        if self._dispatching or self._pop_next(peek=True) is None:
+            return
+        pn.state.execute(functools.partial(self._run_next, self._epoch))
 
     async def _dispatch(self, text: str):
         if self.runner is not None:
@@ -558,14 +820,28 @@ class AgentChat(Viewer):
         text = event.new if event is not None else ""
         if not text or not text.strip():
             return
+        if self._answering():
+            # The text is the typed answer of the docked question; Enter moves on or sends the answers.
+            _set_text(self._feed._widget, text)
+            self._dock.enter(text)
+            return
+        if self._deciding():
+            # The text is the reason of the docked approval; sending must not swallow it.
+            _set_text(self._feed._widget, text)
+            return
+
+        epoch = self._epoch
 
         async def run():
-            await self.submit(text)
+            # Typed before the conversation was reset, it belongs to the old one.
+            if epoch == self._epoch:
+                await self.submit(text)
 
         pn.state.execute(run)
 
     def _on_stop(self, *_):
-        self.cancel_queued()
+        if self._queued:
+            self._pause()
         cancel = getattr(self.runner, "cancel", None)
         if callable(cancel):
             cancel()
@@ -573,17 +849,25 @@ class AgentChat(Viewer):
     def _update_running(self, *_):
         if self.readonly:
             return
+        deciding = self._deciding()
+        widget = self._feed._widget
         # Only sending waits for the run: a disabled input would lose its focus
         # and its text, and the user could not type the next message meanwhile.
-        self._feed._widget.disabled_enter = self.state.running and not self.queue_while_running
-        if not self.state.running and self._queued is not None and _QUEUED_ID in self._notices:
-            text = self._queued
-            self._set_queued(None)
+        widget.disabled_enter = deciding or (self.state.running and not self.queue_while_running)
+        placeholder = _REASON_PLACEHOLDER if deciding else _ANSWER_PLACEHOLDER if self._answering() else self.placeholder
+        if widget.placeholder != placeholder:
+            widget.placeholder = placeholder
+        self._advance()
 
-            async def run():
-                await self._dispatch(text)
-
-            pn.state.execute(run)
+    def _pop_next(self, peek: bool = False) -> str | None:
+        # The next waits for the run before it, for its own edit to finish and for a decision being made.
+        if self.state.running or self._paused or not self._queued or self._queued[0][0] == self._editing or self._owned():
+            return None
+        key, text = self._queued[0]
+        if not peek:
+            self._queued = self._queued[1:]
+            self._notices.clear(key)
+        return text
 
     def _update_items(self, *_):
         items = self.state.items
@@ -710,10 +994,12 @@ class AgentChat(Viewer):
         else:
             card = ToolCallCard(
                 item, state=self.state, approval_factory=self._approval_factory(), question_factory=self._question_factory(),
-                label=self.tool_labels.get(item.tool_name), show_artifact=self._chip_shown,
+                label=self.tool_labels.get(item.tool_name), show_artifact=self._chip_shown, docked=self._dock.kinds if self._dock is not None else [],
             )
             self._watch(self, lambda e, c=card: setattr(c, "approval_factory", self._approval_factory()), ["approval_factory", "can_approve"])
             self._watch(self, lambda e, c=card: setattr(c, "question_factory", self._question_factory()), ["question_factory", "can_answer"])
+            if self._dock is not None:
+                self._watch(self._dock, lambda e, c=card: setattr(c, "docked", e.new), ["kinds"])
             self._watch(self, lambda e, c=card, i=item: setattr(c, "label", self.tool_labels.get(i.tool_name)), "tool_labels")
         self._views[id(item)] = card
         message = pmui.ChatMessage(card, **params)
@@ -790,7 +1076,7 @@ class AgentChat(Viewer):
             return item.status == "success"
         if item.status != "success":
             return False
-        if item.approval is not None and item.approval.status != "approved":
+        if item.approval is not None and (self._approvals_docked() or item.approval.status != "approved"):
             return False
         # A question and its answer are part of the conversation.
         if item.question is not None:
@@ -1182,6 +1468,9 @@ class AgentChat(Viewer):
                 return group.message
         return None
 
+    def _approvals_docked(self) -> bool:
+        return self._dock is not None and "approval" in self._dock.kinds
+
     def _question_factory(self):
         factory, can_answer = (None if self.readonly else self.question_factory), self.can_answer
         if factory is None or can_answer is None:
@@ -1314,6 +1603,11 @@ class _CellRow:
     def release(self):
         for cell in self.cells:
             cell.release()
+
+
+def _set_text(widget, text: str):
+    with edit_readonly(widget):
+        widget.param.update(value_input=text)
 
 
 def _show_thinking(item: MessageState) -> bool:
