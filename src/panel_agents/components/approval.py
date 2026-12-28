@@ -356,6 +356,8 @@ class ApprovalCard(Viewer):
             params["state"] = state
         super().__init__(**params)
         self._given_reason: str | None = None
+        # A host's own veto, ``(args | None) -> bool``, kept apart from ``can_approve`` so replacing the hook cannot drop it.
+        self._host_check: Callable[[dict[str, Any] | None], bool] | None = None
         self._form: SchemaForm | None = None
         self._args_pane = pn.pane.HTML(_args_html(self.request.args), stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(0, 4))
         self._diff_pane = pn.pane.HTML("", stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(0, 4))
@@ -484,7 +486,7 @@ class ApprovalCard(Viewer):
     def _sync_extras(self):
         # A host deciding through its own controls shows the actions itself.
         self._extras.objects = [
-            action._button(margin=(4, 4), disabled=not self.permitted, on_click=lambda e, a=action: self.act(a))
+            action._button(margin=(4, 4), disabled=not self._effective_permitted(), on_click=lambda e, a=action: self.act(a))
             for action in self.extra_actions
         ] if self.show_actions else []
 
@@ -513,6 +515,17 @@ class ApprovalCard(Viewer):
             # The runner validates edits with the tool's own validator before the policy sees them.
             return False
         return _hook_allows(self.can_approve, request, self.current_user, args)
+
+    def _host_allows(self, args: dict[str, Any] | None = None) -> bool:
+        if self._host_check is None:
+            return True
+        try:
+            return bool(self._host_check(args))
+        except Exception:
+            return False
+
+    def _effective_permitted(self) -> bool:
+        return self._host_allows() and self.permitted
 
     @property
     def is_edited(self) -> bool:
@@ -564,7 +577,10 @@ class ApprovalCard(Viewer):
             label=labels["edit"],
             description="Edit the arguments before approving" if _is_default(labels, "approve") else "Edit the arguments first",
         )
-        permitted = self.permitted
+        permitted = self._effective_permitted()
+        if not permitted and self.editing and self._host_check is not None:
+            # A host that refuses the user takes the editor away too, not only its decision controls.
+            self.editing = False
         self._approve.disabled = self._deny.disabled = not permitted
         for button in self._extras.objects:
             button.disabled = not permitted
@@ -594,7 +610,7 @@ class ApprovalCard(Viewer):
     def _check(self, approved: bool) -> str | None:
         if self.request.status != "pending":
             return "This request has already been resolved."
-        if not self.permitted:
+        if not self._effective_permitted():
             return self._policy_text(self.resolved_labels)
         mode = self.require_reason
         needs_reason = mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and approved and self.is_edited)
@@ -605,7 +621,7 @@ class ApprovalCard(Viewer):
         self._reason.error_state = False
         if approved and self.editing and self._form is not None and self._form.validate():
             return "Fix the highlighted arguments before approving." if _is_default(self.resolved_labels, "approve") else "Fix the highlighted arguments first."
-        if approved and self.is_edited and not self._allows(self.edited_args):
+        if approved and self.is_edited and not (self._allows(self.edited_args) and self._host_allows(self.edited_args)):
             return f"You are not permitted to {_lower(self.resolved_labels['approve'])} the call with these arguments."
         return None
 

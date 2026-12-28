@@ -776,7 +776,10 @@ def test_a_watcher_changing_the_cards_user_on_clear_does_not_decide_as_that_user
         button.clicks += 1
     request = state.approvals["t1"]
     assert (request.status, request.user, request.reason) == ("pending", None, None) and changed == []
-    assert box.value_input == "wrong channel"
+    # The box is no longer t1's, so its reason waits for t1 rather than landing in the draft.
+    assert dock.deciding is None and box.value_input == ""
+    card.user = "bob"
+    assert dock.deciding == "t1" and box.value_input == "wrong channel"
 
 
 def test_a_watcher_swapping_the_cards_request_on_clear_decides_neither():
@@ -796,7 +799,9 @@ def test_a_watcher_swapping_the_cards_request_on_clear_decides_neither():
     box.param.watch(swap, "value_input")
     dock._buttons.objects[0].clicks += 1
     assert state.approvals["t1"].status == "pending" and other.approvals["t1"].status == "pending"
-    assert changed == [] and box.value_input == "wrong channel"
+    assert changed == [] and box.value_input == ""
+    card.param.update(request=state.approvals["t1"], state=state)
+    assert dock.deciding == "t1" and box.value_input == "wrong channel"
 
 
 def ops_only(request, user):
@@ -859,3 +864,133 @@ def test_a_card_overriding_permitted_can_narrow_but_not_widen(allowed):
     assert (chat.feed._widget.placeholder == _REASON_PLACEHOLDER) is allowed
     assert dock.approve() is allowed
     assert state.approvals["t1"].status == ("approved" if allowed else "pending")
+
+
+def alice_only(request, user):
+    return user == "alice"
+
+
+@pytest.mark.parametrize("override", ["permitted", "_allows"])
+@pytest.mark.parametrize("decision", ["approve", "deny", "change"])
+def test_a_card_override_cannot_widen_who_decides(override, decision):
+    class Lenient(ApprovalCard):
+        pass
+
+    setattr(Lenient, override, property(lambda self: True) if override == "permitted" else (lambda self, args: True))
+    state = make_state()
+    changed = []
+    dock = PendingDock(state, user="bob", approval_factory=lambda r, s: Lenient(
+        r, s, can_approve=alice_only, extra_actions=[ApprovalAction("Change", on_decided=changed.append)],
+    ))
+    ask_approval(state)
+    card = dock.card
+    assert isinstance(card, Lenient) and not dock.permitted and not dock._footer.visible
+    assert card._edit_toggle.disabled and card._policy.visible
+    if decision == "change":
+        dock._extras_for(dock.current, card)[0].clicks += 1
+    else:
+        getattr(dock, decision)()
+    assert not card.approve() and not card.deny()
+    request = state.approvals["t1"]
+    assert (request.status, request.user) == ("pending", None) and changed == []
+
+
+@pytest.mark.parametrize("decision", ["approve", "change"])
+@pytest.mark.parametrize("revoke", ["chat_hook", "card_user"])
+def test_a_revocation_while_the_error_clears_decides_nothing(decision, revoke):
+    state = make_state()
+    changed = []
+    chat = AgentChat(state, approval_factory=lambda r, s: ApprovalCard(
+        r, s, require_reason="always", extra_actions=[ApprovalAction("Change", on_decided=changed.append)],
+    ))
+    dock = chat.pending_dock
+    ask_approval(state)
+    card, box = dock.card, chat.feed._widget
+
+    def click():
+        if decision == "approve":
+            return dock.approve()
+        dock._buttons.objects[0].clicks += 1
+
+    click()
+    assert card.error and state.approvals["t1"].status == "pending"
+
+    def on_clear(event):
+        if not event.new:
+            if revoke == "chat_hook":
+                chat.can_approve = lambda request, user: False
+            else:
+                card.user = "mallory"
+    card.param.watch(on_clear, "error")
+    type_text(box, "go ahead")
+    click()
+    request = state.approvals["t1"]
+    assert (request.status, request.user, request.reason) == ("pending", None, None) and changed == []
+
+
+def test_a_failed_click_keeps_its_reason_with_its_request_when_the_dock_steps():
+    state = make_state()
+    chat = AgentChat(state)
+    dock = chat.pending_dock
+    ask_approval(state, "t1", timestamp=1.0)
+    ask_approval(state, "t2", timestamp=2.0)
+    box = chat.feed._widget
+    type_text(box, "t1's reason")
+    stepped = []
+
+    def step_on_clear(event):
+        if not event.new and not stepped:
+            stepped.append(True)
+            dock.step(1)
+    box.param.watch(step_on_clear, "value_input")
+    assert not dock.approve()
+    assert dock.deciding == "t2" and box.value_input == ""
+    assert dock.approve()
+    t2 = state.approvals["t2"]
+    assert (t2.status, t2.reason) == ("approved", None)
+    assert dock.deciding == "t1" and box.value_input == "t1's reason"
+
+
+def test_a_failed_click_keeps_its_reason_out_of_the_draft_on_revoke_and_regrant():
+    state = make_state()
+    chat = AgentChat(state)
+    dock, box = chat.pending_dock, chat.feed._widget
+    type_text(box, "my draft")
+    ask_approval(state)
+    assert dock.deciding == "t1" and box.value_input == ""
+    type_text(box, "the reason")
+
+    def revoke_on_clear(event):
+        if not event.new and dock.deciding == "t1":
+            chat.can_approve = lambda request, user: False
+    watcher = box.param.watch(revoke_on_clear, "value_input")
+    assert not dock.approve()
+    assert dock.deciding is None and box.value_input == "my draft"
+    box.param.unwatch(watcher)
+    chat.can_approve = None
+    assert dock.deciding == "t1" and box.value_input == "the reason"
+    assert dock.approve() and state.approvals["t1"].reason == "the reason"
+    assert box.value_input == "my draft"
+
+
+def test_replacing_the_cards_hook_keeps_the_chats_refusal_on_the_card():
+    state = make_state()
+    chat = AgentChat(state, can_approve=lambda request, user: False, approval_factory=lambda r, s: ApprovalCard(r, s))
+    dock = chat.pending_dock
+    ask_approval(state)
+    card = dock.card
+    card.can_approve = lambda request, user: True
+    assert not dock.permitted and not dock._footer.visible
+    assert card._edit_toggle.disabled and card._policy.visible and "not permitted" in card._policy.object
+    assert not card.approve() and state.approvals["t1"].status == "pending"
+
+
+def test_revoking_while_editing_closes_the_editor():
+    state = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: ApprovalCard(r, s))
+    ask_approval(state)
+    card = dock.card
+    edit_channel(card, "#data")
+    assert card.editing and not card._edit_toggle.disabled
+    card.can_approve = lambda request, user: False
+    assert not card.editing and card._edit_toggle.disabled and not dock._footer.visible

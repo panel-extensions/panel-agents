@@ -162,7 +162,7 @@ class PendingDock(Viewer):
     ``reason_input``, the decision controls and the permission checks: it
     decides as its own ``user``, only the request it shows, on its own
     ``state``, and the card's ``can_approve`` and the dock's must both
-    allow it.
+    allow it, called with the edited arguments for an edited approval.
     """
 
     state = param.ClassSelector(class_=RunState, constant=True, doc="The RunState whose pending items are shown.")
@@ -176,9 +176,12 @@ class PendingDock(Viewer):
     approval_factory = param.Callable(default=None, allow_None=True, doc="""
         Callable ``(ApprovalRequest, RunState) -> ApprovalCard`` building
         the card of each approval, e.g. ``AgentChat.approval_factory``; None
-        builds an ``ApprovalCard``. The dock embeds the card, hides its own
-        reason field and buttons and decides through it, adding its
-        ``can_approve`` to the card's. The card must be built for the very
+        builds an ``ApprovalCard``. The dock embeds the card and hides its
+        reason field and buttons. Decisions go through the dock's own
+        controls and checks and its state's ``resolve_approval``: the
+        dock's ``can_approve`` and the card's are each called, for the call
+        as asked and as edited, and the card's ``permitted`` can only add a
+        refusal. The card must be built for the very
         request and ``state`` passed in, and leave ``user`` unset or equal
         to the dock's; anything else is not shown, and the dock says the
         call cannot be decided here.""")
@@ -201,6 +204,13 @@ class PendingDock(Viewer):
     reason_input = param.Parameter(default=None, allow_refs=False, doc="""
         A text input whose text is sent as the reason with a decision and
         cleared after it, e.g. the composer's box.""")
+
+    keep_reason = param.Callable(default=None, allow_None=True, doc="""
+        Called ``(request, reason)`` with the reason of a click that
+        decided nothing once ``reason_input`` no longer holds that
+        request's reason, e.g. another item is shown, so a host keeping a
+        reason per item can give it back later; without it the reason is
+        dropped rather than put in front of another item.""")
 
     index = param.Integer(default=0, bounds=(0, None), doc="""
         Position of the item shown among ``pending``, oldest first.""")
@@ -362,14 +372,14 @@ class PendingDock(Viewer):
             return card.permitted
         if request.status != "pending" or not self._drives(request, card):
             return False
-        # ApprovalCard's own check, which an override can narrow but not widen, and the dock's hook on its own, which a
-        # card replacing its ``can_approve`` cannot drop.
+        # Both hooks are called here, so a card overriding ``permitted`` or ``_allows`` can only add a veto.
+        user = self.current_user
+        if not (_hook_allows(self.can_approve, request, user) and _hook_allows(card.can_approve, request, user)):
+            return False
         try:
-            if not (ApprovalCard.permitted.fget(card) and card.permitted):
-                return False
+            return bool(card.permitted)
         except Exception:
             return False
-        return _hook_allows(self.can_approve, request, self.current_user)
 
     def _showing(self, request: ApprovalRequest) -> bool:
         return (
@@ -393,12 +403,22 @@ class PendingDock(Viewer):
         card = self._card_for(request)
         if not self._permits(request, card) or (action is not None and action not in card.extra_actions):
             return False
-        self._show_error("")
         state, user = self.state, self.current_user
         if action is not None:
             approved = action.approve
-        widget = self.reason_input
         reason = self._reason()
+        if (error := self._refusal(card, approved, reason)) is not None:
+            card.error = error
+            return False
+        if approved and card.editing and card.form is not None and card.form.validate():
+            fix = _is_default(card.resolved_labels, "approve")
+            card.error = "Fix the highlighted arguments before approving." if fix else "Fix the highlighted arguments first."
+            return False
+        # Every reactive write comes before the final checks: watchers on the errors or the box may change the card,
+        # its hooks, its user or which item is shown, and nothing written after the checks could undo a decision.
+        self._show_error("")
+        card.error = ""
+        widget = self.reason_input
         # Cleared first: deciding moves on to the next item, whose own reason the box may then hold.
         if widget is not None:
             _set_input(widget, "")
@@ -406,38 +426,36 @@ class PendingDock(Viewer):
         try:
             done = self._resolve(request, card, state, user, approved, reason)
         finally:
-            if not done and widget is not None and not self._reason():
-                _set_input(widget, reason)
+            if not done and widget is not None:
+                self._return_reason(request, reason)
         if done and action is not None:
             action._notify(request)
         return done
 
+    def _refusal(self, card: ApprovalCard, approved: bool, reason: str) -> str | None:
+        """Why ``card`` needs a reason it was not given, or None."""
+        mode, edited = card.require_reason, approved and card.is_edited
+        if (mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and edited)) and not reason:
+            return "A reason is required for this decision."
+        return None
+
     def _resolve(self, request: ApprovalRequest, card: ApprovalCard, state: RunState, user: str | None, approved: bool, reason: str) -> bool:
         """
         Decide ``request`` on ``state`` as ``user``, captured at the click. The dock resolves it itself rather than
-        through the card, since watchers and app hooks running in between may change the card, its user or its request.
+        through the card, and checks everything again right before, with no writes in between, since watchers and app
+        hooks running since the click may have changed the card, its hooks, its user or its request.
         """
-        changed = "That request changed before it was decided, so nothing was decided."
         if not self._still(request, card, state, user) or not self._permits(request, card):
-            self._show_error(changed)
+            self._show_error("That request changed before it was decided, so nothing was decided.")
             return False
-        labels = card.resolved_labels
+        if (error := self._refusal(card, approved, reason)) is not None:
+            card.error = error
+            return False
         edited = approved and card.is_edited
-        mode = card.require_reason
-        if (mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and edited)) and not reason:
-            card.error = "A reason is required for this decision."
-            return False
-        if approved and card.editing and card.form is not None and card.form.validate():
-            card.error = "Fix the highlighted arguments before approving." if _is_default(labels, "approve") else "Fix the highlighted arguments first."
-            return False
         args = copy.deepcopy(card.edited_args if edited else request.args) if approved else None
         if edited and not self._allows_edit(request, card, state, user, args):
-            card.error = f"You are not permitted to {_lower(labels['approve'])} the call with these arguments."
+            card.error = f"You are not permitted to {_lower(card.resolved_labels['approve'])} the call with these arguments."
             return False
-        if not self._still(request, card, state, user):
-            self._show_error(changed)
-            return False
-        card.error = ""
         try:
             state.resolve_approval(request.tool_call_id, approved, args=args, reason=reason or None, user=user)
         except (PermissionError, ValueError) as e:
@@ -445,12 +463,27 @@ class PendingDock(Viewer):
             return False
         return request.status != "pending"
 
+    def _return_reason(self, request: ApprovalRequest, reason: str):
+        """Give the reason of a click that decided nothing back to ``request``, in the box only if it still holds its reason."""
+        if not reason:
+            return
+        if self.deciding == request.tool_call_id and self.current is request:
+            if not self._reason():
+                _set_input(self.reason_input, reason)
+        elif self.keep_reason is not None:
+            self.keep_reason(request, reason)
+
     def _allows_edit(self, request: ApprovalRequest, card: ApprovalCard, state: RunState, user: str | None, args: dict[str, Any]) -> bool:
         """Whether the runner, the dock's hook and the card's live hook each allow approving ``request`` with ``args``."""
         check = getattr(state, "_decision_check", None)
         if check is not None and check(request, user, args, True):
             return False
-        return _hook_allows(self.can_approve, request, user, args) and _hook_allows(card.can_approve, request, user, args)
+        if not (_hook_allows(self.can_approve, request, user, args) and _hook_allows(card.can_approve, request, user, args)):
+            return False
+        try:
+            return bool(card._allows(args))
+        except Exception:
+            return False
 
     def _reason(self) -> str:
         widget = self.reason_input
@@ -482,6 +515,8 @@ class PendingDock(Viewer):
             _release(old)
         self._cards[key] = card
         self._owners[key] = request
+        if isinstance(card, ApprovalCard):
+            card._update_controls()
         return card
 
     def _approval_card(self, request: ApprovalRequest) -> Any:
@@ -501,12 +536,15 @@ class PendingDock(Viewer):
         params: dict[str, Any] = {"embedded": True, "show_actions": False, "user": self.user}
         if self.labels is not None and card.labels is None:
             params["labels"] = self.labels
-        if (dock_hook := self.can_approve) is not None:
-            card_hook = card.can_approve
-            # Both must allow it: an app's card adds its own rules (e.g. only the person who asked) to the dock's.
-            params["can_approve"] = dock_hook if card_hook is None else (
-                lambda r, u: bool(dock_hook(r, u)) and bool(card_hook(r, u))
-            )
+        key = request.tool_call_id
+
+        def host_check(args):
+            if self._cards.get(key) is not card or self._owners.get(key) is not request or not self._permits(request, card):
+                return False
+            return args is None or self._allows_edit(request, card, self.state, self.current_user, args)
+
+        # The dock's verdict, not a hook the card could replace: its refusal message, editor and toggle follow it too.
+        card._host_check = host_check
         card.param.update(params)
         return card
 
@@ -679,6 +717,8 @@ class PendingDock(Viewer):
 def _release(card: Any):
     if isinstance(card, ApprovalCard | QuestionCard):
         card.release()
+    if isinstance(card, ApprovalCard):
+        card._host_check = lambda args: False
     if isinstance(card, QuestionCard):
         card._active = lambda: False
 
