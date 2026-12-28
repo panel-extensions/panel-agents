@@ -83,7 +83,7 @@ def test_run_error_fails_running_tool_calls():
 
 @pytest.mark.parametrize("approved", [True, False])
 def test_approval_flow(approved):
-    state = RunState(flush_interval=0, decided_by="anyone")
+    state = RunState(flush_interval=0)
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ToolCallStart(tool_call_id="t1", tool_name="drop", run_id="r"),

@@ -5,16 +5,12 @@ Approvals and questions docked in the chat's composer.
 
 Runs without a model. "Post to Slack" asks for two approvals, shown one at
 a time in the dock above the input, whose text box becomes the reason sent
-with the decision; "Allow for this chat" in the ⋯ menu skips the question
-for later posts. "Ask me a question" docks a clarifying question instead.
+with the decision. "Ask me a question" docks a clarifying question instead.
 Messages typed while the answer runs wait as "Next: …" rows above the
 input, where Edit puts one back in the box and × removes it. Each decision
 leaves one line in the timeline where the call happened.
 
 "Toggle a notice" shows a notice in the stack above the dock.
-
-Add ``?as=alice`` to the URL to see a run someone else asked for: the dock
-shows it read-only.
 """
 
 from __future__ import annotations
@@ -25,7 +21,7 @@ import json
 
 import panel as pn
 
-from panel_agents import AgentChat, ApprovalPolicy, ApprovalRule, Notice, RunState
+from panel_agents import AgentChat, ApprovalPolicy, Notice, RunState
 from panel_agents import events as ev
 
 pn.extension()
@@ -35,23 +31,14 @@ def app():
     # Built per session in a closure: the run keeps going after the served module is gone.
     state = RunState(flush_interval=0)
     ids = itertools.count()
-    # The demo's tools are its own, so it trusts its own list of the ones that may be approved for the chat.
-    policy = ApprovalPolicy(
-        [ApprovalRule("slack_post_message", allow_for_chat=True), "send_email"],
-        grantable=lambda name, tool_def: name in {"slack_post_message"},
-    )
-    conversation = "demo"
-
-
-    def asker() -> str | None:
-        return pn.state.session_args.get("as", [b""])[0].decode() or None
+    policy = ApprovalPolicy(["slack_post_message", "send_email"])
 
 
     def start(text: str) -> str:
         n = next(ids)
         run = f"run-{n}"
         state.apply_many([
-            ev.RunStarted(run_id=run, user=asker(), conversation_id=conversation),
+            ev.RunStarted(run_id=run),
             ev.TextMessageStart(message_id=f"u-{n}", role="user", run_id=run),
             ev.TextMessageContent(message_id=f"u-{n}", delta=text, run_id=run),
             ev.TextMessageEnd(message_id=f"u-{n}", run_id=run),
@@ -94,12 +81,11 @@ def app():
             ("send_email", {"to": "dana@example.com", "subject": "Top 3 states by additions"}, "Send an email."),
         ]:
             call_id = call(run, tool, args)
-            if not policy.requires_approval(tool, args, grants=state.chat_grants, scope=conversation):
+            if not policy.requires_approval(tool, args):
                 state.apply(ev.ToolCallResult(tool_call_id=call_id, content="done", run_id=run))
                 continue
             state.apply(ev.ApprovalRequested(
                 tool_call_id=call_id, tool_name=tool, args=args, description=description, run_id=run,
-                grant=policy.grant_key(tool, args, conversation),
             ))
             approvals.append(call_id)
         await settled(*approvals)

@@ -11,7 +11,6 @@ permission hook.
 from __future__ import annotations
 
 import fnmatch
-import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -53,15 +52,6 @@ class ApprovalRule:
         Seconds to wait for a decision before the call is denied, with
         the reason recorded, so a run nobody attends still finishes.
         None uses the policy's ``timeout``.
-    allow_for_chat
-        Whether the person deciding a call may approve the tool for the
-        rest of the conversation ("Allow for this chat" in the chat's
-        approval menu), after which its calls under this same rule run
-        without asking until the conversation ends. Off by default and
-        only allowed on a rule naming one tool exactly, never a pattern,
-        so each tool is opted in on its own; leave it off for tools that
-        save, delete, share or publish, whose every call deserves a look.
-        The policy's ``grantable`` must also accept the tool.
     """
 
     tool: str
@@ -74,33 +64,22 @@ class ApprovalRule:
 
     timeout: float | None = None
 
-    allow_for_chat: bool = False
-
     def __post_init__(self):
         if self.timeout is not None and self.timeout <= 0:
             raise ValueError(f"timeout must be a positive number of seconds, not {self.timeout!r}.")
-        if self.allow_for_chat and any(c in self.tool for c in "*?["):
-            raise ValueError(f"allow_for_chat needs a rule naming one tool exactly, not the pattern {self.tool!r}.")
         if self.labels is not None:
             object.__setattr__(self, "labels", FrozenLabels(check_labels(self.labels)))
-        # Grants name the rule object they were given under, so a replaced rule, even one with an equal-looking
-        # closure, never inherits them.
-        object.__setattr__(self, "_token", uuid.uuid4().hex)
 
     def matches(self, tool_name: str, args: dict[str, Any] | None = None) -> bool:
         """Whether a call to ``tool_name`` with ``args`` needs approval under this rule."""
-        return self._match(tool_name, args)[0]
-
-    def _match(self, tool_name: str, args: dict[str, Any] | None) -> tuple[bool, bool]:
-        """Whether the rule matches, and whether it did so without its ``when`` failing."""
         if not fnmatch.fnmatchcase(tool_name, self.tool):
-            return False, True
+            return False
         if self.when is None:
-            return True, True
+            return True
         try:
-            return bool(self.when(dict(args or {}))), True
+            return bool(self.when(dict(args or {})))
         except Exception:
-            return True, False
+            return True
 
     def permits(self, request: ApprovalRequest, user: str | None) -> bool:
         """Whether ``user`` may approve or deny ``request``."""
@@ -126,14 +105,6 @@ class ApprovalPolicy:
     is denied, for every rule without a ``timeout`` of its own and for
     calls that tools put to a person themselves. None waits indefinitely.
 
-    ``grantable`` says which tools may be approved for the rest of a chat
-    at all, ``(tool_name, tool_def) -> bool``, where ``tool_def`` is the
-    framework's definition of the tool (a pydantic-ai ``ToolDefinition``)
-    or None when unknown. Decide from what the app trusts, such as the
-    toolset or server the tool comes from, not from its name. Only a tool
-    it accepts and whose rule has ``allow_for_chat`` can be; None, the
-    default, accepts none, so every call is approved on its own.
-
     The policy decides which calls ``AgentRunner`` puts to a person. The
     agent's own deferred-call handlers, e.g. an ``ApprovalReviewer``, run
     first and decide calls without the ``approvers`` check.
@@ -147,16 +118,11 @@ class ApprovalPolicy:
     True
     """
 
-    def __init__(
-        self, rules: Sequence[ApprovalRule | str] = (), *, timeout: float | None = None,
-        grantable: Callable[[str, Any], bool] | None = None,
-    ):
+    def __init__(self, rules: Sequence[ApprovalRule | str] = (), *, timeout: float | None = None):
         if timeout is not None and timeout <= 0:
             raise ValueError(f"timeout must be a positive number of seconds, not {timeout!r}.")
         self.rules: list[ApprovalRule] = [ApprovalRule(rule) if isinstance(rule, str) else rule for rule in rules]
         self.timeout = timeout
-        self.grantable = grantable
-        self._revision = uuid.uuid4().hex
 
     def __repr__(self) -> str:
         timeout = f", timeout={self.timeout!r}" if self.timeout is not None else ""
@@ -164,68 +130,16 @@ class ApprovalPolicy:
 
     def timeout_for(self, tool_name: str, args: dict[str, Any] | None = None) -> float | None:
         """Seconds a call waits for a decision before it is denied, or None to wait indefinitely."""
-        return self._timeout(self.rule_for(tool_name, args))
-
-    def _timeout(self, rule: ApprovalRule | None) -> float | None:
+        rule = self.rule_for(tool_name, args)
         return rule.timeout if rule is not None and rule.timeout is not None else self.timeout
 
     def rule_for(self, tool_name: str, args: dict[str, Any] | None = None) -> ApprovalRule | None:
         """The first rule matching the call, if any."""
-        return self._first(tool_name, args)[0]
+        return next((rule for rule in self.rules if rule.matches(tool_name, args)), None)
 
-    def _first(self, tool_name: str, args: dict[str, Any] | None) -> tuple[ApprovalRule | None, bool]:
-        # Each rule's ``when`` runs once per check, so a predicate failing only sometimes cannot both ask and grant.
-        for rule in self.rules:
-            matched, clean = rule._match(tool_name, args)
-            if matched:
-                return rule, clean
-        return None, True
-
-    def requires_approval(
-        self, tool_name: str, args: dict[str, Any] | None = None, *,
-        grants: Collection[str] = (), scope: str | None = None, tool_def: Any = None,
-    ) -> bool:
-        """
-        Whether a call to ``tool_name`` with ``args`` must be approved before
-        it runs. ``grants`` are the approvals given for the rest of the
-        conversation ``scope`` (``RunState.chat_grants``); a call needs no
-        approval when its ``grant_key`` is among them.
-        """
-        return self._requires(self._first(tool_name, args), tool_name, grants, scope, tool_def)
-
-    def _requires(
-        self, match: tuple[ApprovalRule | None, bool], tool_name: str, grants: Collection[str], scope: str | None,
-        tool_def: Any,
-    ) -> bool:
-        rule, clean = match
-        if rule is None:
-            return False
-        key = self._grant_key(rule, clean, tool_name, scope, tool_def)
-        return key is None or key not in grants
-
-    def grant_key(
-        self, tool_name: str, args: dict[str, Any] | None = None, scope: str | None = None, tool_def: Any = None,
-    ) -> str | None:
-        """
-        What approving a call "for this chat" grants: the conversation
-        ``scope``, this policy and the exact rule the call falls under, so
-        the grant covers neither another rule, a replaced policy or rule
-        nor a later conversation. None when the call cannot be approved for
-        the chat: no scope, its rule lacks ``allow_for_chat``, its ``when``
-        failed or ``grantable`` does not accept the tool ``tool_def``.
-        """
-        rule, clean = self._first(tool_name, args)
-        return None if rule is None else self._grant_key(rule, clean, tool_name, scope, tool_def)
-
-    def _grant_key(self, rule: ApprovalRule, clean: bool, tool_name: str, scope: str | None, tool_def: Any) -> str | None:
-        if scope is None or not (clean and rule.allow_for_chat and rule.tool == tool_name) or self.grantable is None:
-            return None
-        try:
-            if not bool(self.grantable(tool_name, tool_def)):
-                return None
-        except Exception:
-            return None
-        return "\x1f".join((scope, self._revision, rule._token, tool_name))
+    def requires_approval(self, tool_name: str, args: dict[str, Any] | None = None) -> bool:
+        """Whether a call to ``tool_name`` with ``args`` must be approved before it runs."""
+        return self.rule_for(tool_name, args) is not None
 
     def can_approve(self, request: ApprovalRequest, user: str | None) -> bool:
         """

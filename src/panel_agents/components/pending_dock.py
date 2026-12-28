@@ -29,13 +29,10 @@ from .tool_call import resolve_label
 
 _Pending = ApprovalRequest | QuestionRequest
 
-_ALLOW_FOR_CHAT = "Allow for this chat"
-
 _KEYS_ESM = """
-// The dock's shortcuts, taken before the composer sees the key and only for keys typed in the dock's composer or,
-// when it is the only dock waiting on the page, with nothing focused: Escape focuses Deny and Cmd/Ctrl+Enter approves; for questions 1-9 pick one of the options
-// shown (unless the box holds a typed answer) and Enter moves on or sends. Every message names the item and step it
-// was typed at, and held keys repeat nothing, so one keystroke never decides the item shown after it.
+// The question shortcuts, taken before the composer sees the key and only for keys typed in this dock's composer: 1-9
+// pick one of the options shown (unless the box holds a typed answer) and Enter moves on or sends. Every message names
+// the item and step it was typed at, and held keys repeat nothing, so one keystroke never answers the item shown after it.
 const scopeOf = (el) => {
   let node = el, dock = null
   while (node) {
@@ -46,72 +43,37 @@ const scopeOf = (el) => {
   return dock
 }
 
-const deep = (root, selector) => {
-  if (!root) return null
-  const found = root.querySelector(selector) ?? (root.shadowRoot && deep(root.shadowRoot, selector))
-  if (found) return found
-  for (const node of root.querySelectorAll("*")) {
-    const hit = node.shadowRoot && deep(node.shadowRoot, selector)
-    if (hit) return hit
-  }
-  return null
-}
-
-const visible = (node) => !!node && node.isConnected && node.getClientRects().length > 0
-
-const docks = (globalThis.__panelAgentsPendingDocks ??= new Set())
-
 const isText = (node) => node?.tagName === "TEXTAREA" || (node?.tagName === "INPUT" && ["text", "search", ""].includes(node.type))
 
 export function render({ model, el }) {
   const take = (e, msg) => {
     e.preventDefault()
     e.stopPropagation()
-    if (msg && !e.repeat) model.send_msg({ ...msg, token: model.token })
+    if (!e.repeat) model.send_msg({ ...msg, token: model.token })
   }
   const onKeydown = (e) => {
-    const mode = model.mode
-    if (!mode || e.isComposing) return
+    if (model.mode !== "question" || e.isComposing) return
     const scope = scopeOf(el)
     const path = e.composedPath()
     const target = path[0]
-    const idle = target === document.body || target === document.documentElement
-    if (!idle && !(scope && path.includes(scope))) return
-    // With nothing focused a key belongs to a dock only when it is the one dock on the page waiting for one.
-    if (idle && [...docks].filter((dock) => dock.active()).length !== 1) return
+    if (!scope || !path.includes(scope) || !isText(target)) return
     const plain = !e.metaKey && !e.ctrlKey && !e.altKey
-    if (mode === "approval") {
-      if (e.key === "Escape" && plain) {
-        const deny = deep(scope ?? document, ".pending-dock-deny")
-        const button = deny && (deep(deny, "button") ?? deny)
-        if (button) { take(e); button.focus() }
-      } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-        take(e, { key: "approve" })
-      }
-      return
-    }
-    const typing = isText(target)
-    if (e.key === "Enter" && plain && !e.shiftKey && (typing || idle)) {
-      take(e, { key: "enter", text: typing ? target.value : null })
-    } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= model.options && plain && !(typing && target.value)) {
+    if (e.key === "Enter" && plain && !e.shiftKey) {
+      take(e, { key: "enter", text: target.value })
+    } else if (/^[1-9]$/.test(e.key) && Number(e.key) <= model.options && plain && !target.value) {
       take(e, { key: "pick", number: Number(e.key) })
     }
   }
-  const entry = { active: () => !!model.mode && visible(scopeOf(el) ?? el) }
-  docks.add(entry)
   window.addEventListener("keydown", onKeydown, true)
-  model.on("remove", () => {
-    docks.delete(entry)
-    window.removeEventListener("keydown", onKeydown, true)
-  })
+  model.on("remove", () => window.removeEventListener("keydown", onKeydown, true))
 }
 """
 
 
 class PendingDockKeys(JSComponent):
-    """The keyboard shortcuts of a ``PendingDock``, sent to it as messages."""
+    """The keyboard shortcuts of a ``PendingDock``'s questions, sent to it as messages."""
 
-    mode = param.Selector(default="", objects=["", "approval", "question"])
+    mode = param.Selector(default="", objects=["", "question"])
 
     token = param.String(default="", doc="Names the item and question step shown; keys typed at another are ignored.")
 
@@ -147,19 +109,12 @@ class DecisionRecord:
     """The time of the decision, as HH:MM."""
 
 
-def decision_record(request: _Pending, state: RunState | None = None, user: str | None = None) -> DecisionRecord:
-    """
-    The one-line record of ``request``. A pending request names whom it
-    waits for: ``user`` themself ("your OK") unless the run was asked for
-    by someone else.
-    """
+def decision_record(request: _Pending) -> DecisionRecord:
+    """The one-line record of ``request``."""
     when = _clock(request.resolved_at)
     if request.status == "pending":
         if isinstance(request, QuestionRequest) and not request.answerable:
             return DecisionRecord("Waits for the run's answerer", "warning")
-        requester = state.requester(request.run_id) if state is not None else None
-        if requester is not None and requester != user:
-            return DecisionRecord(f"Waits for {requester}", "warning", who=requester)
         verdict = "Waits for your OK" if isinstance(request, ApprovalRequest) else "Waits for your answer"
         return DecisionRecord(verdict, "warning")
     # Only an item closed without a decision reads "Not decided": a run's answerer or reviewer may still have decided it.
@@ -179,8 +134,6 @@ def decision_record(request: _Pending, state: RunState | None = None, user: str 
     reason = f"“{request.reason}”" if request.reason else ""
     if request.status == "approved":
         verdict = labels["approved_edited"] if request.edited else labels["approved"]
-        if request.for_chat:
-            verdict = f"{verdict} for this chat"
         return DecisionRecord(verdict, "success", reason, who=who, when=when)
     return DecisionRecord(labels["denied"], "error", reason, who=who, when=when)
 
@@ -191,16 +144,13 @@ class PendingDock(Viewer):
     controls deciding it, meant to sit on top of a chat's composer.
 
     Approvals show what the call does and its arguments (editable as in
-    ``ApprovalCard``) above Deny and Approve, with "Allow for this chat"
-    in a menu where the request can be approved for the chat (see
-    ``ApprovalRule.allow_for_chat``). The text of ``reason_input``, e.g.
+    ``ApprovalCard``) above Deny and Approve. The text of ``reason_input``, e.g.
     the composer's own box, is sent as the reason. Questions show a
     ``QuestionCard`` asking one question at a time. Several waiting items
     are shown one at a time, oldest first, with a stepper.
 
-    Who may decide follows ``RunState.decided_by``, the runner's policy
-    and the ``can_approve`` or ``can_answer`` hooks; anyone else sees the
-    item without its controls.
+    Who may decide follows the runner's policy and the ``can_approve`` or
+    ``can_answer`` hooks; anyone else sees the item without its controls.
     """
 
     state = param.ClassSelector(class_=RunState, constant=True, doc="The RunState whose pending items are shown.")
@@ -293,7 +243,6 @@ class PendingDock(Viewer):
         self._key_target: tuple[Any, ...] | None = None
         self._key_refs: tuple[Any, ...] = ()
         self.state.param.watch(self._refresh, ["pending_approvals", "pending_questions"])
-        self.state.param.watch(lambda e: self._propagate(), ["decided_by"])
         self._refresh()
 
     def __panel__(self):
@@ -326,10 +275,10 @@ class PendingDock(Viewer):
         if self.pending:
             self.index = (self.index + delta) % len(self.pending)
 
-    def approve(self, for_chat: bool = False) -> bool:
+    def approve(self) -> bool:
         """Approve the approval shown, with the reason typed; returns whether it was resolved."""
         current = self.current
-        return current is not None and self._decide(current, True, for_chat)
+        return current is not None and self._decide(current, True)
 
     def deny(self) -> bool:
         """Deny the approval shown, with the reason typed; returns whether it was resolved."""
@@ -362,15 +311,13 @@ class PendingDock(Viewer):
         if msg.get("token") != self._keys.token:
             return
         key, card = msg.get("key"), self.card
-        if key == "approve" and self.deciding is not None:
-            self.approve()
-        elif key == "enter":
+        if key == "enter":
             text = msg.get("text")
             self.enter(text if isinstance(text, str) else None)
         elif key == "pick" and self.answering is not None and isinstance(card, QuestionCard) and isinstance(msg.get("number"), int):
             card.pick_index(msg["number"])
 
-    def _decide(self, request: ApprovalRequest, approved: bool, for_chat: bool = False) -> bool:
+    def _decide(self, request: ApprovalRequest, approved: bool) -> bool:
         # Controls belong to one request object: a late click must not decide another shown now, even under the same id.
         current = self.current
         if (current is None or current is not request or self._shown is not request or current.status != "pending"
@@ -386,7 +333,7 @@ class PendingDock(Viewer):
         # Cleared first: deciding moves on to the next item, whose own reason the box may then hold.
         if widget is not None:
             _set_input(widget, "")
-        done = card.approve(reason, for_chat) if approved else card.deny(reason)
+        done = card.approve(reason) if approved else card.deny(reason)
         if not done and widget is not None and not self._reason():
             _set_input(widget, reason)
         return done
@@ -424,8 +371,8 @@ class PendingDock(Viewer):
         self._cards[request.tool_call_id] = card
         return card
 
-    def _actions_for(self, request: ApprovalRequest, card: ApprovalCard) -> tuple[Any, ...]:
-        """Deny, Approve and the menu of ``request``, made for it alone so a stale click names it."""
+    def _actions_for(self, request: ApprovalRequest) -> tuple[Any, ...]:
+        """Deny and Approve of ``request``, made for it alone so a stale click names it."""
         key = request.tool_call_id
         if (entry := self._actions.get(key)) is not None and entry[0] is request:
             return entry[1]
@@ -437,19 +384,7 @@ class PendingDock(Viewer):
             color="primary", variant="contained", size="small", disable_elevation=True, margin=(0, 2),
             css_classes=["pending-dock-approve"], on_click=lambda e: self._decide(request, True),
         )
-        more = pn.ui.MenuButton(
-            items=[{"label": _ALLOW_FOR_CHAT, "icon": "done_all"}], icon="more_horiz", label="", variant="text", size="small",
-            margin=(0, 2), description="More decisions", css_classes=["pending-dock-more"],
-            sx={"minWidth": "32px", "& .MuiButton-endIcon": {"display": "none"}, "& .MuiButton-startIcon": {"margin": 0}},
-        )
-
-        def on_more(event):
-            item = getattr(event, "new", event)
-            if isinstance(item, dict) and item.get("label") == _ALLOW_FOR_CHAT:
-                self._decide(request, True, for_chat=True)
-
-        more.on_click(on_more)
-        actions = (deny, approve, more)
+        actions = (deny, approve)
         self._actions[key] = (request, actions)
         return actions
 
@@ -519,11 +454,10 @@ class PendingDock(Viewer):
             self._title.object = f"{label or current.tool_name}?"
             self._tool.param.update(object=current.tool_name, visible=bool(label))
             labels = card.resolved_labels
-            deny, approve, more = self._actions_for(current, card)
+            deny, approve = self._actions_for(current)
             deny.label, approve.label = labels["deny"], labels["approve_edited"] if card.is_edited else labels["approve"]
-            more.visible = current.allow_for_chat and not card.is_edited
-            if self._buttons.objects != [deny, approve, more]:
-                self._buttons.objects = [deny, approve, more]
+            if self._buttons.objects != [deny, approve]:
+                self._buttons.objects = [deny, approve]
             self._footer.visible = permitted
             self._watch_card(card)
         else:
@@ -550,7 +484,7 @@ class PendingDock(Viewer):
         if self.deciding != key or self.answering != answering:
             with param.edit_constant(self):
                 self.param.update(deciding=key, answering=answering)
-        self._keys.mode = "approval" if key is not None else "question" if answering is not None else ""
+        self._keys.mode = "question" if answering is not None else ""
         self._sync_keys()
 
     def _sync_keys(self):

@@ -1,7 +1,7 @@
 import pytest
 from panel.util import edit_readonly
 
-from panel_agents import AgentChat, ApprovalPolicy, ApprovalRule, RunState
+from panel_agents import AgentChat, RunState
 from panel_agents import events as ev
 from panel_agents.components.approval import ApprovalCard
 from panel_agents.components.pending_dock import PendingDock, decision_record
@@ -10,9 +10,9 @@ from panel_agents.components.question import QuestionCard
 QUESTIONS = [{"header": "Years", "question": "Which years?", "options": [{"label": "2022-2025"}, {"label": "2022-2026"}]}]
 
 
-def make_state(user=None):
+def make_state():
     state = RunState(flush_interval=0)
-    state.apply(ev.RunStarted(run_id="r", user=user))
+    state.apply(ev.RunStarted(run_id="r"))
     return state
 
 
@@ -99,166 +99,23 @@ def test_input_is_the_reason_while_an_approval_waits():
     assert "agent-chat-noticed" not in box.css_classes
 
 
-def test_allow_for_chat_is_offered_only_where_the_request_allows_it():
-    state = make_state()
-    dock = PendingDock(state)
-    ask_approval(state, "t1")
-    assert not dock._actions["t1"][1][2].visible
-    with pytest.raises(ValueError, match="cannot be approved for the rest of the chat"):
-        state.resolve_approval("t1", True, for_chat=True)
-    assert not dock.approve(for_chat=True) and state.approvals["t1"].status == "pending"
-
-    ask_approval(state, "t2", timestamp=2.0, grant="conv\x1f0\x1fpost")
-    dock.step(1)
-    deny, approve, more = dock._actions["t2"][1]
-    assert dock.current is state.approvals["t2"] and more.visible
-    assert dock._decide(state.approvals["t2"], True, for_chat=True)
-    assert state.approvals["t2"].for_chat and state.chat_grants == ["conv\x1f0\x1fpost"]
-    assert decision_record(state.approvals["t2"]).verdict == "Approved for this chat"
-
-
-def test_approving_for_the_chat_refuses_edited_arguments():
-    state = make_state()
-    ask_approval(state, grant="g")
-    with pytest.raises(ValueError, match="cannot be approved"):
-        state.resolve_approval("t1", True, args={"channel": "#all"}, for_chat=True)
-
-
-def _when_fails(args):
-    raise RuntimeError("boom")
-
-
-def _any_tool(name, tool_def):
-    return True
-
-
-def test_grants_cover_only_their_own_rule_scope_and_clean_match():
-    policy = ApprovalPolicy([
-        ApprovalRule("post", when=lambda a: a.get("public"), approvers={"admin"}, allow_for_chat=True),
-        ApprovalRule("post", allow_for_chat=True),
-    ], grantable=_any_tool)
-    private = policy.grant_key("post", {}, "c1")
-    public = policy.grant_key("post", {"public": True}, "c1")
-    assert private and public and private != public
-    assert not policy.requires_approval("post", {}, grants=[private], scope="c1")
-    assert policy.requires_approval("post", {"public": True}, grants=[private], scope="c1")
-    assert policy.requires_approval("post", {}, grants=[private], scope="c2")
-    assert policy.requires_approval("post", {}, grants=[private])
-    assert policy.grant_key("post", {}, None) is None
-
-    failing = ApprovalPolicy([ApprovalRule("post", when=_when_fails, allow_for_chat=True)], grantable=_any_tool)
-    assert failing.grant_key("post", {}, "c1") is None
-
-
-def _policy_for(approver):
-    return ApprovalPolicy([ApprovalRule("post", approvers=lambda request, user: user == approver, allow_for_chat=True)], grantable=_any_tool)
-
-
-def test_a_replaced_policy_or_rule_never_inherits_a_grant():
-    alice = _policy_for("alice")
-    grant = alice.grant_key("post", {}, "c1")
-    assert not alice.requires_approval("post", {}, grants=[grant], scope="c1")
-    # Same factory, same closure name: still a different policy.
-    assert _policy_for("bob").requires_approval("post", {}, grants=[grant], scope="c1")
-    alice.rules = [ApprovalRule("post", approvers=alice.rules[0].approvers, allow_for_chat=True)]
-    assert alice.requires_approval("post", {}, grants=[grant], scope="c1")
-
-
-def test_a_predicate_is_evaluated_once_and_fails_closed():
-    calls = []
-
-    def flaky(args):
-        calls.append(1)
-        if len(calls) % 2:
-            raise RuntimeError("transient")
-        return True
-
-    policy = ApprovalPolicy([ApprovalRule("post", when=flaky, allow_for_chat=True)], grantable=_any_tool)
-    grant = f"c1\x1f{policy._revision}\x1f{policy.rules[0]._token}\x1fpost"
-    # The first evaluation fails, so the call is asked about even though a second one would succeed.
-    assert policy.requires_approval("post", {}, grants=[grant], scope="c1")
-    assert len(calls) == 1
-    assert not policy.requires_approval("post", {}, grants=[grant], scope="c1")
-
-
-@pytest.mark.parametrize("grantable", [None, lambda name, tool_def: False, lambda name, tool_def: 1 / 0])
-@pytest.mark.parametrize("tool", ["save", "delete", "share", "search"])
-def test_exact_rules_grant_only_with_a_trusted_capability(tool, grantable):
-    policy = ApprovalPolicy([ApprovalRule(tool, allow_for_chat=True)], grantable=grantable)
-    assert policy.grant_key(tool, {}, "c1") is None
-    assert policy.requires_approval(tool, {}, grants=[f"c1\x1f{policy._revision}\x1f{policy.rules[0]._token}\x1f{tool}"], scope="c1")
-
-
-@pytest.mark.parametrize("pattern", ["*", "save_*", "delete_?", "[sd]hare", "share*"])
-def test_allow_for_chat_needs_a_rule_naming_one_tool(pattern):
-    with pytest.raises(ValueError, match="naming one tool exactly"):
-        ApprovalRule(pattern, allow_for_chat=True)
-    policy = ApprovalPolicy([ApprovalRule(pattern), ApprovalRule("search", allow_for_chat=True)])
-    for tool in ("save_dashboard", "delete_a", "share", "shared"):
-        assert policy.grant_key(tool, {}, "c1") is None
-
-
 @pytest.mark.parametrize("item", ["approval", "question"])
-def test_only_the_requester_decides_and_others_see_it_read_only(item):
-    state = make_state(user="alice")
+def test_refused_users_see_the_item_read_only(item):
+    state = make_state()
     (ask_approval if item == "approval" else ask_question)(state)
-    bob = PendingDock(state, user="bob")
-    alice = PendingDock(state, user="alice")
+    refuse = lambda request, user: user == "alice"  # noqa: E731
+    bob = PendingDock(state, user="bob", can_approve=refuse, can_answer=refuse)
+    alice = PendingDock(state, user="alice", can_approve=refuse, can_answer=refuse)
 
     assert not bob.permitted and alice.permitted
     assert not bob._footer.visible
     assert alice._footer.visible is (item == "approval")
     if item == "approval":
-        assert "Waiting for alice" in bob.card._policy.object
         assert not bob.approve() and state.approvals["t1"].status == "pending"
-        with pytest.raises(PermissionError):
-            state.resolve_approval("t1", False, user="bob")
     else:
-        assert not bob.card.cancel() and bob.card.error == "Waiting for alice"
-        with pytest.raises(PermissionError):
-            state.cancel_question("q1", user="bob")
-
-    state.decided_by = "anyone"
-    bob._propagate()
+        assert not bob.card.cancel() and state.questions["q1"].status == "pending"
+    bob.can_approve = bob.can_answer = None
     assert bob.permitted
-
-
-def test_requester_rule_is_shared_by_every_view_and_the_state():
-    state = make_state(user="alice")
-    ask_approval(state)
-    card = ApprovalCard(state.approvals["t1"], state, user="bob")
-    assert not card.permitted and not card.approve()
-    assert ApprovalCard(state.approvals["t1"], state, user="alice").permitted
-    assert PendingDock(state, user="alice").permitted and not PendingDock(state, user="bob").permitted
-
-
-def test_requesters_are_compared_exactly():
-    anonymous = RunState(flush_interval=0)
-    anonymous.apply(ev.RunStarted(run_id="r"))
-    ask_approval(anonymous)
-    request = anonymous.approvals["t1"]
-    assert anonymous.requester_refusal(request, None) is None
-    assert anonymous.requester_refusal(request, "bob")
-
-    shared = make_state(user="alice")
-    shared.apply(ev.RunStarted(run_id="r2"))
-    shared.apply(ev.ApprovalRequested(tool_call_id="t9", tool_name="post", args={}, run_id="r2"))
-    assert shared.requester_refusal(shared.approvals["t9"], "bob")
-    with pytest.raises(PermissionError):
-        shared.resolve_approval("t9", True, user="bob")
-    ask_approval(shared)
-    assert shared.requester_refusal(shared.approvals["t1"], None) == "Waiting for alice"
-    shared.decided_by = "anyone"
-    assert shared.requester_refusal(shared.approvals["t1"], None) is None
-
-
-def test_hooks_still_refuse_the_requester():
-    state = make_state(user="alice")
-    ask_approval(state)
-    dock = PendingDock(state, user="alice", can_approve=lambda request, user: False)
-    assert not dock.permitted and not dock._footer.visible
-    dock.can_approve = None
-    assert dock.permitted
 
 
 def test_dock_answers_questions_through_its_card():
@@ -283,15 +140,8 @@ def test_decision_record_reads_what_happened(decision, expected):
     state = make_state()
     ask_approval(state)
     state.apply(ev.ApprovalResolved(tool_call_id="t1", run_id="r", timestamp=0, **decision))
-    record = decision_record(state.approvals["t1"], state)
+    record = decision_record(state.approvals["t1"])
     assert (record.verdict, record.tone, record.detail, record.who) == expected
-
-
-def test_pending_record_names_whom_it_waits_for():
-    state = make_state(user="alice")
-    ask_approval(state)
-    assert decision_record(state.approvals["t1"], state, "alice").verdict == "Waits for your OK"
-    assert decision_record(state.approvals["t1"], state, "bob").verdict == "Waits for alice"
 
 
 def test_timeline_keeps_one_line_per_docked_call():
@@ -317,10 +167,10 @@ def test_a_question_answered_by_the_run_is_not_read_as_undecided():
     state.apply(ev.QuestionAnswered(
         tool_call_id="q1", answers=[{"header": "Years", "selected": ["2022-2026"]}], actor="run", run_id="r", timestamp=0,
     ))
-    record = decision_record(state.questions["q1"], state)
+    record = decision_record(state.questions["q1"])
     assert record.verdict == "Asked" and "2022-2026" in record.detail
     replayed = RunState.from_events(state.events)
-    assert decision_record(replayed.questions["q1"], replayed) == record
+    assert decision_record(replayed.questions["q1"]) == record
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -346,25 +196,23 @@ def test_deciding_the_last_of_two_in_a_chat_moves_back_to_the_first(external):
 def test_a_late_click_cannot_decide_the_next_request():
     state = make_state()
     dock = PendingDock(state)
-    ask_approval(state, "t1", timestamp=1.0, grant="g")
-    ask_approval(state, "t2", timestamp=2.0, grant="g")
-    deny_a, approve_a, more_a = dock._actions["t1"][1]
+    ask_approval(state, "t1", timestamp=1.0)
+    ask_approval(state, "t2", timestamp=2.0)
+    deny_a, approve_a = dock._actions["t1"][1]
     assert dock.approve()
     assert dock.current is state.approvals["t2"]
 
     approve_a.clicks += 1
     deny_a.clicks += 1
-    assert not dock._decide(state.approvals["t1"], True, for_chat=True)
+    assert not dock._decide(state.approvals["t1"], True)
     assert state.approvals["t2"].status == "pending"
     assert "no longer shown" in dock._error.object
 
 
-def test_markup_in_names_and_errors_shows_literally():
-    state = make_state(user="<img src=x onerror=alert(1)>")
+def test_markup_in_errors_shows_literally():
+    state = make_state()
     ask_approval(state)
-    dock = PendingDock(state, user="bob")
-    policy = dock.card._policy.object
-    assert "\\<img" in policy and "<img" not in policy.replace("\\<img", "")
+    dock = PendingDock(state)
     dock._show_error("[x](javascript:alert(1)) <b>")
     assert "<b>" not in dock._error.object and "](javascript" not in dock._error.object
 
@@ -502,17 +350,14 @@ def test_the_composer_is_the_other_answer_and_enter_moves_on():
     assert dock.answering is None and box.value_input == "draft"
 
 
-def test_keys_pick_options_and_approve():
+def test_no_key_decides_an_approval():
     state = make_state()
     ask_approval(state)
     dock = PendingDock(state)
-    assert dock._keys.mode == "approval"
-    press(dock, key="pick", number=1)
-    press(dock, key="approve")
-    assert state.approvals["t1"].status == "approved"
-    ask_question(state)
     assert dock._keys.mode == ""
-    assert PendingDock(state, user="bob")._keys.mode == ""
+    for msg in ({"key": "approve"}, {"key": "pick", "number": 1}, {"key": "enter", "text": "ok"}):
+        press(dock, **msg)
+    assert state.approvals["t1"].status == "pending"
 
 
 def test_cards_and_watchers_are_released():
@@ -531,17 +376,17 @@ def test_cards_and_watchers_are_released():
 def test_retired_controls_cannot_decide_a_request_reusing_the_id():
     state = make_state()
     dock = PendingDock(state)
-    ask_approval(state, "t1", grant="g")
-    deny, approve, more = dock._actions["t1"][1]
+    ask_approval(state, "t1")
+    deny, approve = dock._actions["t1"][1]
     old = state.approvals["t1"]
     state.reset()
     state.apply(ev.RunStarted(run_id="r"))
-    ask_approval(state, "t1", grant="g")
+    ask_approval(state, "t1")
     assert dock.current is not old and dock.current.tool_call_id == "t1"
 
     approve.clicks += 1
     deny.clicks += 1
-    assert not dock._decide(old, True, for_chat=True)
+    assert not dock._decide(old, True)
     assert state.approvals["t1"].status == "pending"
     assert dock._actions["t1"][1][1] is not approve
 
@@ -607,22 +452,6 @@ def test_dismissing_an_edited_row_during_an_approval_drops_its_text():
     assert box.value_input == "" and chat.queued == []
 
 
-def test_switching_to_requester_only_hands_the_input_back():
-    state = make_state(user="alice")
-    state.decided_by = "anyone"
-    chat = AgentChat(state)
-    chat.pending_dock.user = "bob"
-    box = chat.feed._widget
-    type_text(box, "draft")
-    ask_approval(state)
-    type_text(box, "why")
-    assert chat.pending_dock.deciding == "t1"
-    state.decided_by = "requester"
-    dock = chat.pending_dock
-    assert not dock.permitted and not dock._footer.visible and dock.deciding is None
-    assert box.value_input == "draft"
-
-
 def test_moving_the_edit_lets_the_head_go_once_idle(monkeypatch):
     import asyncio
 
@@ -645,7 +474,7 @@ def test_only_an_accepted_denial_pauses_the_queue(monkeypatch, dock_pending):
 
     _sync_execute(monkeypatch)
     sent = []
-    state = make_state(user="alice")
+    state = make_state()
     chat = AgentChat(state, callback=sent.append, add_user_message=False, queue_while_running=True, dock_pending=dock_pending)
     asyncio.run(chat.submit("follow-up"))
     ask_approval(state)
@@ -672,24 +501,6 @@ def test_a_denial_holds_the_queue_past_the_end_of_the_run(monkeypatch):
     assert sent == [] and chat.paused and chat.queued == ["follow-up"]
 
 
-def test_a_key_typed_at_one_request_never_decides_the_next():
-    state = make_state()
-    ask_approval(state, "a", timestamp=1.0)
-    ask_approval(state, "b", timestamp=2.0)
-    dock = PendingDock(state)
-    typed_at_a = dock._keys.token
-
-    press(dock, key="approve")
-    press(dock, token=typed_at_a, key="approve")
-    assert state.approvals["a"].status == "approved" and state.approvals["b"].status == "pending"
-
-    ask_approval(state, "c", timestamp=3.0)
-    typed_at_b = dock._keys.token
-    state.resolve_approval("b", False)
-    press(dock, token=typed_at_b, key="approve")
-    assert state.approvals["c"].status == "pending"
-
-
 def test_a_question_step_gets_its_own_key_token():
     state = make_state()
     two = [
@@ -712,17 +523,6 @@ def test_digits_are_shortcuts_only_for_the_options_shown(options, expected):
     state.apply(ev.QuestionAsked(tool_call_id="q", tool_name="ask_user_question", questions=questions, run_id="r"))
     chat = AgentChat(state=state)
     assert chat.pending_dock._keys.options == expected
-
-
-def test_a_request_id_still_pending_is_not_asked_again():
-    state = make_state()
-    ask_approval(state, "a")
-    original = state.approvals["a"]
-    dock = PendingDock(state)
-    state.apply(ev.ApprovalRequested(tool_call_id="a", tool_name="delete", args={}, run_id="r", timestamp=5.0))
-
-    assert state.approvals["a"] is original and dock.current is original
-    assert sum(isinstance(e, ev.ApprovalRequested) for e in state.events) == 1
 
 
 def test_a_permission_refresh_keeps_the_typed_answer_and_its_form_in_step():

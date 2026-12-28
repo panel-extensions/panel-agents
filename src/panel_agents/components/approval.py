@@ -421,8 +421,6 @@ class ApprovalCard(Viewer):
 
     def _allows(self, args: dict[str, Any]) -> bool:
         request = self.request
-        if self.state is not None and self.state.requester_refusal(request, self.current_user):
-            return False
         check = getattr(self.state, "_decision_check", None)
         if args is not request.args and check is not None and check(request, self.current_user, args, True):
             # The runner validates edits with the tool's own validator before the policy sees them.
@@ -477,8 +475,6 @@ class ApprovalCard(Viewer):
         """The policy message; ``markdown`` escapes the labels for the alert, while errors are escaped as a whole."""
         if self.policy_message is not None:
             return self.policy_message
-        if self.state is not None and (refusal := self.state.requester_refusal(self.request, self.current_user)):
-            return _escape_markdown(refusal) if markdown else refusal
         verbs = f"{_lower(labels['approve'])} or {_lower(labels['deny'])}"
         return f"You are not permitted to {_escape_markdown(verbs) if markdown else verbs} this tool call."
 
@@ -535,27 +531,25 @@ class ApprovalCard(Viewer):
             return f"You are not permitted to {_lower(self.resolved_labels['approve'])} the call with these arguments."
         return None
 
-    def approve(self, reason: str | None = None, for_chat: bool = False) -> bool:
+    def approve(self, reason: str | None = None) -> bool:
         """
-        Approve the call, with edits if any. Returns whether it was resolved.
-
-        ``reason`` replaces the card's own reason field, and ``for_chat``
-        approves the tool for the rest of the chat where the request allows it.
+        Approve the call, with edits if any, and ``reason`` in place of the
+        card's own field. Returns whether it was resolved.
         """
-        return self._resolve(True, reason, for_chat)
+        return self._resolve(True, reason)
 
     def deny(self, reason: str | None = None) -> bool:
         """Deny the call, with ``reason`` in place of the card's own field. Returns whether it was resolved."""
         return self._resolve(False, reason)
 
-    def _resolve(self, approved: bool, reason: str | None = None, for_chat: bool = False) -> bool:
+    def _resolve(self, approved: bool, reason: str | None = None) -> bool:
         self._given_reason = reason
         try:
-            return self._decide(approved, for_chat)
+            return self._decide(approved)
         finally:
             self._given_reason = None
 
-    def _decide(self, approved: bool, for_chat: bool) -> bool:
+    def _decide(self, approved: bool) -> bool:
         if error := self._check(approved):
             self.error = error
             return False
@@ -566,7 +560,7 @@ class ApprovalCard(Viewer):
         try:
             self.state.resolve_approval(
                 self.request.tool_call_id, approved, args=args,
-                reason=self._reason_text() or None, user=self.current_user, for_chat=for_chat,
+                reason=self._reason_text() or None, user=self.current_user,
             )
         except (PermissionError, ValueError) as e:
             self.error = str(e)
@@ -584,8 +578,6 @@ class ApprovalCard(Viewer):
         undecided = not approved and request.actor == "run"
         if undecided:
             verdict = "Not decided"
-        elif approved and request.for_chat:
-            verdict = f"{verdict} for this chat"
         if undecided:
             who = " · the run stopped"
         elif request.user:

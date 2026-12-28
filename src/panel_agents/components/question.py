@@ -256,8 +256,6 @@ class QuestionCard(Viewer):
     def permitted(self) -> bool:
         """Whether the current user may answer, by this card's ``can_answer`` and the runner's."""
         request, user = self.request, self.current_user
-        if self.state is not None and self.state.requester_refusal(request, user):
-            return False
         check = getattr(self.state, "_answer_check", None)
         if check is not None and check(request, user):
             return False
@@ -372,7 +370,7 @@ class QuestionCard(Viewer):
             self.error = "Answer every question first, or skip."
             return False
         if not self.permitted:
-            self.error = self._refusal_text()
+            self.error = self.policy_message
             return False
         try:
             self.state.answer_question(self.request.tool_call_id, answers, user=self.current_user)
@@ -387,7 +385,7 @@ class QuestionCard(Viewer):
         if not self._shown():
             return False
         if not self.permitted:
-            self.error = self._refusal_text()
+            self.error = self.policy_message
             return False
         try:
             self.state.cancel_question(self.request.tool_call_id, user=self.current_user)
@@ -396,10 +394,6 @@ class QuestionCard(Viewer):
             return False
         self.error = ""
         return True
-
-    def _refusal_text(self) -> str:
-        refusal = self.state.requester_refusal(self.request, self.current_user) if self.state is not None else None
-        return refusal or self.policy_message
 
     @param.depends("error", watch=True)
     def _show_error(self):
@@ -425,7 +419,7 @@ class QuestionCard(Viewer):
         if not request.answerable:
             text = "Waiting for the run's answerer."
         elif answerable and not permitted:
-            text = self._refusal_text()
+            text = self.policy_message
         else:
             text = "Waiting for an answer."
         if self.redacted:

@@ -12,9 +12,8 @@ from panel_agents import events as ev
 pytestmark = pytest.mark.ui
 
 
-def _chat(page, width=420, height=700, dark=False, decided_by="anyone", **params):
-    # The test applies runs outside the page's session, so nobody there could decide them as their requester.
-    state = RunState(flush_interval=0, decided_by=decided_by)
+def _chat(page, width=420, height=700, dark=False, **params):
+    state = RunState(flush_interval=0)
     chat = AgentChat(state=state, tool_labels={"post": "Post to Slack"}, queue_while_running=True, **params)
     page.set_viewport_size({"width": width + 40, "height": height})
     serve_component(page, pn.ui.Page(main=[pn.ui.Column(chat, width=width, height=height - 100)], dark_theme=dark))
@@ -22,9 +21,9 @@ def _chat(page, width=420, height=700, dark=False, decided_by="anyone", **params
     return chat, state
 
 
-def _ask(state, tool_call_id, timestamp, user=None, **params):
+def _ask(state, tool_call_id, timestamp, **params):
     if "r" not in state.runs:
-        state.apply(ev.RunStarted(run_id="r", user=user))
+        state.apply(ev.RunStarted(run_id="r"))
     state.apply(ev.ToolCallStart(tool_call_id=tool_call_id, tool_name="post", run_id="r"))
     state.apply(ev.ApprovalRequested(
         tool_call_id=tool_call_id, tool_name="post", args={"channel": f"#{tool_call_id}"}, run_id="r", timestamp=timestamp, **params,
@@ -34,7 +33,7 @@ def _ask(state, tool_call_id, timestamp, user=None, **params):
 @pytest.mark.parametrize(("width", "dark"), [(760, False), (360, True)])
 def test_approvals_wait_in_the_composer_and_the_box_is_the_reason(page, width, dark):
     chat, state = _chat(page, width=width, dark=dark)
-    _ask(state, "t1", 1.0, grant="c\x1f0\x1fpost")
+    _ask(state, "t1", 1.0)
     _ask(state, "t2", 2.0)
 
     dock = page.locator(".pending-dock")
@@ -62,28 +61,13 @@ def test_approvals_wait_in_the_composer_and_the_box_is_the_reason(page, width, d
     expect(textarea).to_have_attribute("placeholder", "Ask the agent…")
 
 
-def test_allow_for_chat_sits_in_the_more_menu(page):
-    chat, state = _chat(page)
-    _ask(state, "t1", 1.0, grant="c\x1f0\x1fpost")
-
-    page.get_by_role("button", name="More decisions").click()
-    page.get_by_role("menuitem", name="Allow for this chat").click()
-    wait_until(lambda: state.chat_grants == ["c\x1f0\x1fpost"], page)
-    expect(page.locator(".tool-call-card", has_text="Approved for this chat")).to_have_count(1)
-
-    _ask(state, "t2", 2.0)
-    expect(page.locator(".pending-dock")).to_contain_text("Post to Slack?")
-    expect(page.get_by_role("button", name="More decisions")).to_be_hidden()
-
-
-def test_others_see_the_approval_read_only(page):
-    chat, state = _chat(page, decided_by="requester")
-    _ask(state, "t1", 1.0, user="alice")
+def test_refused_users_see_the_approval_read_only(page):
+    chat, state = _chat(page, can_approve=lambda request, user: False)
+    _ask(state, "t1", 1.0)
 
     dock = page.locator(".pending-dock")
-    expect(dock).to_contain_text("Waiting for alice")
+    expect(dock).to_contain_text("You are not permitted to approve or deny this tool call.")
     expect(page.locator(".pending-dock-approve")).to_be_hidden()
-    expect(page.locator(".tool-call-card")).to_contain_text("Waits for alice")
 
 
 def test_queued_follow_ups_are_edited_in_place_on_a_phone(page):
@@ -143,7 +127,7 @@ def test_questions_one_at_a_time_and_paused_follow_ups_on_a_phone(page, dark):
 
 
 @pytest.mark.parametrize("dark", [False, True])
-def test_keys_answer_questions_and_decide_approvals_on_a_phone(page, dark):
+def test_keys_answer_questions_but_never_decide_approvals_on_a_phone(page, dark):
     chat, state = _chat(page, width=350, height=760, dark=dark)
     textarea = page.locator("textarea").first
     textarea.fill("my draft")
@@ -173,33 +157,17 @@ def test_keys_answer_questions_and_decide_approvals_on_a_phone(page, dark):
     _ask(state, "t1", 2.0)
     expect(textarea).to_have_value("")
     textarea.fill("looks fine")
-    textarea.press("Escape")
-    expect(page.locator(".pending-dock-deny button")).to_be_focused()
-    textarea.click()
-    textarea.press("Control+Enter")
+    for key in ("Control+Enter", "Meta+Enter", "Enter", "1"):
+        textarea.press(key)
+    # A later round trip: anything the keys sent has arrived by the time this text does.
+    textarea.press_sequentially("!")
+    wait_until(lambda: chat.feed._widget.value_input == "looks fine1!", page)
+    assert state.approvals["t1"].status == "pending"
+    textarea.fill("looks fine")
+    page.locator(".pending-dock-approve button").click()
     wait_until(lambda: state.approvals["t1"].status == "approved", page)
     assert state.approvals["t1"].reason == "looks fine"
     expect(textarea).to_have_value("my draft")
-
-
-def test_a_held_shortcut_approves_only_the_request_it_was_pressed_at(page):
-    chat, state = _chat(page)
-    _ask(state, "t1", 1.0)
-    _ask(state, "t2", 2.0)
-    textarea = page.locator("textarea").first
-    expect(page.locator(".pending-dock")).to_contain_text("1 of 2")
-
-    textarea.click()
-    page.keyboard.down("Control")
-    page.keyboard.down("Enter")
-    page.keyboard.down("Enter")
-    page.keyboard.up("Enter")
-    page.keyboard.up("Control")
-    wait_until(lambda: state.approvals["t1"].status == "approved", page)
-    # A later round trip: anything the held key sent has arrived by the time this text does.
-    textarea.press_sequentially("ok")
-    wait_until(lambda: chat.feed._widget.value_input == "ok", page)
-    assert state.approvals["t2"].status == "pending"
 
 
 def test_digits_type_into_a_question_without_options(page):
@@ -217,41 +185,3 @@ def test_digits_type_into_a_question_without_options(page):
     textarea.press("Enter")
     wait_until(lambda: state.questions["q1"].status == "answered", page)
     assert state.questions["q1"].answer_for("Year") == ["2026"]
-
-
-def _blur(page):
-    page.evaluate("""() => {
-        let node = document.activeElement
-        while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement
-        node?.blur()
-    }""")
-    wait_until(lambda: page.evaluate("document.activeElement === document.body"), page)
-
-
-def test_an_unfocused_shortcut_decides_nothing_while_two_chats_wait(page):
-    states = [RunState(flush_interval=0, decided_by="anyone") for _ in range(2)]
-    chats = [AgentChat(state=state, tool_labels={"post": "Post to Slack"}) for state in states]
-    page.set_viewport_size({"width": 900, "height": 700})
-    serve_component(page, pn.ui.Page(main=[pn.ui.Row(*(pn.ui.Column(chat, width=420, height=600) for chat in chats))]))
-    textareas = page.locator("textarea:not([aria-hidden])")
-    expect(textareas.nth(1)).to_be_visible()
-    for state in states:
-        _ask(state, "t1", 1.0)
-    expect(page.locator(".pending-dock")).to_have_count(2)
-
-    _blur(page)
-    page.keyboard.press("Control+Enter")
-    # A later round trip: anything the shortcut sent has arrived by the time this text does.
-    textareas.first.press_sequentially("ok")
-    wait_until(lambda: chats[0].feed._widget.value_input == "ok", page)
-    assert [state.approvals["t1"].status for state in states] == ["pending", "pending"]
-
-    textareas.first.press("Control+Enter")
-    wait_until(lambda: states[0].approvals["t1"].status == "approved", page)
-    assert states[1].approvals["t1"].status == "pending"
-
-    # With one dock left waiting, a key typed with nothing focused is its.
-    _blur(page)
-    wait_until(lambda: page.evaluate("[...globalThis.__panelAgentsPendingDocks].filter((d) => d.active()).length") == 1, page)
-    page.keyboard.press("Control+Enter")
-    wait_until(lambda: states[1].approvals["t1"].status == "approved", page)

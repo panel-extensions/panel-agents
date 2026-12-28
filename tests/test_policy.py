@@ -45,7 +45,7 @@ def test_predicate_gets_a_copy_of_the_args():
 
 
 def test_can_approve_by_user_names_and_callable():
-    state = RunState(decided_by="anyone", flush_interval=0)
+    state = RunState(flush_interval=0)
     request = request_for(state, "publish", {})
     by_name = ApprovalPolicy([ApprovalRule("publish", approvers={"admin"})])
     assert by_name.can_approve(request, "admin")
@@ -60,7 +60,7 @@ def test_can_approve_by_user_names_and_callable():
 
 
 def test_card_uses_policy_as_permission_hook():
-    state = RunState(decided_by="anyone", flush_interval=0)
+    state = RunState(flush_interval=0)
     request = request_for(state, "publish", {})
     policy = ApprovalPolicy([ApprovalRule("publish", approvers={"admin"})])
     card = ApprovalCard(request=request, state=state, can_approve=policy.can_approve, user="bob")
@@ -124,7 +124,7 @@ def approve_when_requested(state, decisions):
 
 async def test_runner_policy_pauses_only_matching_calls():
     policy = ApprovalPolicy([ApprovalRule("run_sql", when=lambda args: args["sql"].startswith("DROP"))])
-    runner = AgentRunner(sql_agent("SELECT 1", "DROP TABLE t"), RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(sql_agent("SELECT 1", "DROP TABLE t"), RunState(flush_interval=0), approval_policy=policy)
     approve_when_requested(runner.state, {"call-1": True})
 
     output = await runner.run("go")
@@ -137,7 +137,7 @@ async def test_runner_policy_pauses_only_matching_calls():
 
 
 async def test_runner_policy_denial_is_reported_to_the_model():
-    runner = AgentRunner(sql_agent("DROP TABLE t"), RunState(decided_by="anyone", flush_interval=0), approval_policy=ApprovalPolicy(["run_*"]))
+    runner = AgentRunner(sql_agent("DROP TABLE t"), RunState(flush_interval=0), approval_policy=ApprovalPolicy(["run_*"]))
     approve_when_requested(runner.state, {"call-0": False})
 
     output = await runner.run("go")
@@ -147,14 +147,14 @@ async def test_runner_policy_denial_is_reported_to_the_model():
 
 
 async def test_runner_without_policy_runs_everything():
-    runner = AgentRunner(sql_agent("DROP TABLE t"), RunState(decided_by="anyone", flush_interval=0))
+    runner = AgentRunner(sql_agent("DROP TABLE t"), RunState(flush_interval=0))
     assert await runner.run("go") == "ran DROP TABLE t"
     assert not runner.state.approvals
 
 
 def test_chat_takes_can_approve_from_the_runner_policy():
     policy = ApprovalPolicy([ApprovalRule("run_sql", approvers={"admin"})])
-    runner = AgentRunner(sql_agent(), RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(sql_agent(), RunState(flush_interval=0), approval_policy=policy)
     chat = AgentChat(runner=runner)
     assert chat.can_approve == policy.can_approve
 
@@ -166,7 +166,7 @@ def test_chat_takes_can_approve_from_the_runner_policy():
 
 
 def test_raising_predicates_fail_closed():
-    state = RunState(decided_by="anyone", flush_interval=0)
+    state = RunState(flush_interval=0)
     request = request_for(state, "publish", {})
     rule = ApprovalRule("publish", when=lambda args: args["missing"], approvers=lambda req, user: user.endswith("@x"))
     assert rule.matches("publish", {})
@@ -175,7 +175,7 @@ def test_raising_predicates_fail_closed():
 
 
 def test_requests_are_decided_once():
-    state = RunState(decided_by="anyone", flush_interval=0)
+    state = RunState(flush_interval=0)
     state.apply(ev.ToolCallStart(tool_call_id="t1", tool_name="x", run_id="r"))
     request = request_for(state, "x", {})
     state.resolve_approval("t1", True, user="alice")
@@ -187,7 +187,7 @@ def test_requests_are_decided_once():
 
 
 def test_card_rejects_edits_the_user_may_not_approve():
-    state = RunState(decided_by="anyone", flush_interval=0)
+    state = RunState(flush_interval=0)
     request = request_for(state, "run_sql", {"sql": "SELECT 1"})
     policy = ApprovalPolicy([ApprovalRule("run_sql", when=lambda a: "delete" in a["sql"].lower(), approvers={"admin"}), "run_sql"])
     card = ApprovalCard(request=request, state=state, can_approve=policy.can_approve, user="bob")
@@ -220,7 +220,7 @@ async def test_runner_rejects_edits_that_need_another_approver():
         return f"ran {sql}"
 
     policy = ApprovalPolicy([ApprovalRule("run_sql", when=lambda a: "delete" in a["sql"].lower(), approvers={"admin"}), "run_sql"])
-    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(agent, RunState(flush_interval=0), approval_policy=policy)
 
     def decide(request):
         with pytest.raises(PermissionError):
@@ -247,7 +247,7 @@ async def test_runner_checks_approvers_on_validated_args():
         return "deleted"
 
     policy = ApprovalPolicy([ApprovalRule("delete_node", when=lambda a: a["cascade"], approvers={"admin"})])
-    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(agent, RunState(flush_interval=0), approval_policy=policy)
 
     def decide(request):
         assert request.args == {"name": "sales", "cascade": True}
@@ -261,7 +261,7 @@ async def test_runner_checks_approvers_on_validated_args():
 
 
 def test_chat_follows_a_new_runner_policy():
-    runner = AgentRunner(sql_agent(), RunState(decided_by="anyone", flush_interval=0))
+    runner = AgentRunner(sql_agent(), RunState(flush_interval=0))
     chat = AgentChat(runner=runner)
     assert chat.can_approve is None
     policy = ApprovalPolicy(["run_sql"])
@@ -284,7 +284,7 @@ async def test_edits_are_checked_after_validation_with_nested_defaults():
         return "ok"
 
     policy = ApprovalPolicy([ApprovalRule("delete_node", when=lambda a: a["options"]["cascade"], approvers={"admin"}), "delete_node"])
-    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(agent, RunState(flush_interval=0), approval_policy=policy)
 
     def decide(request):
         assert policy.can_approve(request, "bob")
@@ -308,7 +308,7 @@ async def test_edits_are_checked_after_transforming_validators():
         return "ok"
 
     policy = ApprovalPolicy([ApprovalRule("purge", when=lambda a: a["mode"] == "hard", approvers={"admin"}), "purge"])
-    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(agent, RunState(flush_interval=0), approval_policy=policy)
 
     def decide(request):
         with pytest.raises(PermissionError):
@@ -329,7 +329,7 @@ async def test_denials_need_an_approver_too():
         return "published"
 
     policy = ApprovalPolicy([ApprovalRule("publish", approvers={"admin"})])
-    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0), approval_policy=policy)
+    runner = AgentRunner(agent, RunState(flush_interval=0), approval_policy=policy)
 
     def decide(request):
         with pytest.raises(PermissionError, match="mallory may not decide"):
@@ -349,7 +349,7 @@ async def test_the_runner_acts_on_the_decision_the_state_kept():
         executed.append(sql)
         return "ok"
 
-    runner = AgentRunner(agent, RunState(decided_by="anyone", flush_interval=0), approval_policy=ApprovalPolicy(["run_sql"]))
+    runner = AgentRunner(agent, RunState(flush_interval=0), approval_policy=ApprovalPolicy(["run_sql"]))
     state = runner.state
 
     def on_event(event):

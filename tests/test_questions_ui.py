@@ -108,7 +108,7 @@ def test_skip_a_question_in_the_chat(page):
 
 
 def test_the_approval_queue_lists_questions_with_approvals(page):
-    state = RunState(flush_interval=0, decided_by="anyone")
+    state = RunState(flush_interval=0)
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ApprovalRequested(tool_call_id="a-1", tool_name="drop_table", run_id="r", args={"table": "sales"}),
@@ -132,8 +132,6 @@ def test_the_approval_queue_lists_questions_with_approvals(page):
 def test_a_refused_user_sees_the_question_read_only_in_the_chat(page):
     runner = asking_runner()
     runner.can_answer = lambda request, user: user == "ann"
-    # ann answers on behalf of the anonymous requester.
-    runner.state.decided_by = "anyone"
     chat = AgentChat(runner=runner, placeholder="Ask the agent…")
     serve_component(page, chat)
     send(page, "Build the report")

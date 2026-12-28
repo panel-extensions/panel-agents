@@ -85,7 +85,7 @@ from .model_trace import (
 )
 
 _log = logging.getLogger(__name__)
-from ..state import ApprovalRequest, QuestionRequest, RunState, _new_id, _session_id, _session_user
+from ..state import ApprovalRequest, QuestionRequest, RunState, _new_id
 
 __all__ = [
     "ActionToolset",
@@ -113,7 +113,6 @@ _DENIED_MESSAGE = "The user denied this tool call."
 # pydantic-ai-harness's AskUser tool, matched by name so the adapter does not need the harness to import.
 _QUESTION_TOOL = "ask_user_question"
 
-_UNADMITTED_MESSAGE = "Another request with this tool call id is still waiting, so this call cannot be decided."
 _QUESTION_UNANSWERED = "The run ended before the questions were answered."
 
 
@@ -150,7 +149,7 @@ def _question_asked(requests: DeferredToolRequests, call: ToolCallPart, answerab
     )
 
 
-def _question_result(request: QuestionRequest | ev.QuestionAsked, answered: bool = True) -> Any:
+def _question_result(request: QuestionRequest) -> Any:
     """What the asking tool returns to the model for the answered or declined ``request``."""
     # Only the harness defers question calls, so it is installed whenever one arrives.
     from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, ask_user_result
@@ -158,7 +157,7 @@ def _question_result(request: QuestionRequest | ev.QuestionAsked, answered: bool
     asked = AskUserRequest(
         questions=tuple(Question.model_validate(q) for q in request.questions), id=request.request_id or request.tool_call_id,
     )
-    if not answered or request.status != "answered":
+    if request.status != "answered":
         return ask_user_result(asked, AskUserResponse(cancelled=True))
     answers = tuple(
         AskUserAnswer(header=a["header"], selected=tuple(a["selected"]), custom_answer=a["custom_answer"])
@@ -686,21 +685,7 @@ class _RunCapability(AbstractCapability[Any]):
             if ctx.tool_call_id:
                 runner._validated[ctx.tool_call_id] = validated
             policy = runner.approval_policy
-            if policy is None:
-                return False
-            if type(policy).requires_approval is not ApprovalPolicy.requires_approval:
-                # An overridden hook stays authoritative; it gives no validated match, so nothing it asks for is
-                # offered for the chat.
-                match = (policy.rule_for(tool_def.name, validated), False)
-                if ctx.tool_call_id:
-                    runner._matches[ctx.tool_call_id] = match
-                return bool(policy.requires_approval(tool_def.name, validated))
-            # The rule's ``when`` runs once per call: the request, its timeout and whether it may be granted all
-            # follow this one match, so a predicate failing only sometimes cannot ask once and grant later.
-            match = policy._first(tool_def.name, validated)
-            if ctx.tool_call_id:
-                runner._matches[ctx.tool_call_id] = match
-            return policy._requires(match, tool_def.name, runner.state.chat_grants, runner._conversation, tool_def)
+            return policy is not None and policy.requires_approval(tool_def.name, validated)
 
         return _RecordingApprovalToolset(toolset, needs_approval, runner=runner)
 
@@ -780,10 +765,7 @@ class _RunCapability(AbstractCapability[Any]):
             proposed = runner._validated.get(call.tool_call_id, call.args_as_dict())
             # The state only accepts permitted decisions; this guards against a policy changed in between.
             request = runner.state.approvals.get(call.tool_call_id)
-            if not runner._owns(request):
-                approvals[call.tool_call_id] = ToolDenied(_UNADMITTED_MESSAGE)
-                continue
-            if message := runner._refusal(request, decision.user, decision.args, True):
+            if request is not None and (message := runner._refusal(request, decision.user, decision.args, True)):
                 runner.state.apply(ev.ToolCallResult(tool_call_id=call.tool_call_id, content=message, is_error=True, run_id=runner.run_id))
                 approvals[call.tool_call_id] = ToolDenied(message)
                 continue
@@ -814,15 +796,11 @@ class _QuestionCapability(AbstractCapability[Any]):
             # Only now is it known that no answerer of the run's own took the call, so the person may answer it.
             event.run_id = runner.run_id
             runner.state.apply(event)
-        # A call whose request the state did not admit for this run, e.g. another run waits on the same id, is declined.
-        owned = {call.tool_call_id for call, _ in asked if runner._owns(runner.state.questions.get(call.tool_call_id))}
-        await asyncio.gather(*(runner._wait_for_answer(tool_call_id) for tool_call_id in owned))
+        calls = [call for call, _ in asked]
+        await asyncio.gather(*(runner._wait_for_answer(call.tool_call_id) for call in calls))
         results, answered_by = {}, {}
-        for call, event in asked:
-            request = runner.state.questions.get(call.tool_call_id)
-            if call.tool_call_id not in owned:
-                results[call.tool_call_id] = _question_result(event, answered=False)
-                continue
+        for call in calls:
+            request = runner.state.questions[call.tool_call_id]
             results[call.tool_call_id] = _question_result(request)
             if request.user:
                 answered_by[call.tool_call_id] = request.user
@@ -837,12 +815,8 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     thread_id: str | None = None
     agent_name: str | None = None
     input: Any = None
-    user: str | None = None
-    session_id: str | None = None
-    conversation_id: str | None = None
     tool_defs: dict[str, ToolDefinition] = field(default_factory=dict)
     validated_args: dict[str, dict[str, Any]] = field(default_factory=dict)
-    matches: dict[str, tuple[Any, bool]] = field(default_factory=dict)
     approval_policy: ApprovalPolicy | None = None
     decider: str = "agent"
     """Who decided approvals the runner did not put to a person: the run's one other deferred-call handler, if it has one."""
@@ -872,10 +846,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             self._handling_event = False
 
     async def before_stream(self) -> AsyncIterator[ev.Event]:
-        yield ev.RunStarted(
-            run_id=self.run_id, thread_id=self.thread_id, agent_name=self.agent_name, input=self.input, user=self.user,
-            session_id=self.session_id, conversation_id=self.conversation_id,
-        )
+        yield ev.RunStarted(run_id=self.run_id, thread_id=self.thread_id, agent_name=self.agent_name, input=self.input)
 
     async def after_stream(self) -> AsyncIterator[ev.Event]:
         if self.error is None and self._result is not None:
@@ -956,11 +927,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     def approval_request(self, call: ToolCallPart, metadata: dict[str, Any]) -> ev.ApprovalRequested:
         tool_def = self.tool_defs.get(call.tool_name)
         args = self.validated_args.get(call.tool_call_id, call.args_as_dict())
-        policy = self.approval_policy
-        match = None
-        if policy is not None:
-            match = self.matches.get(call.tool_call_id) or policy._first(call.tool_name, args)
-        rule, clean = match or (None, True)
+        rule = self.approval_policy.rule_for(call.tool_name, args) if self.approval_policy else None
         guardrail = (metadata.get(call.tool_call_id) or {}).get(_GUARDRAIL_KEY)
         return self._stamp(ev.ApprovalRequested(
             tool_call_id=call.tool_call_id, tool_name=call.tool_name, args=args,
@@ -968,10 +935,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             description=tool_def.description if tool_def else None,
             labels=dict(rule.labels) if rule is not None and rule.labels else None,
             reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
-            timeout=policy._timeout(rule) if policy is not None else None,
-            grant=policy._grant_key(
-                rule, clean, call.tool_name, self.conversation_id, tool_def,
-            ) if policy is not None and rule is not None else None,
+            timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
         ))
 
     async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[ev.Event]:
@@ -1153,13 +1117,11 @@ class AgentRunner(param.Parameterized):
             self.transcript = list(self.messages)
         self._capability: _RunCapability | None = None
         self._stream: _PanelEventStream | None = None
-        self._matches: dict[str, tuple[Any, bool]] = {}
-        self._conversation = _new_id("conv-")
+        self._own_decision = False
         self._trace_listeners: list[ModelTraceRecorder] = []
         self._unsubscribe = self.state.subscribe(self._on_event)
         self.state._decision_check = self._refusal
         self.state._answer_check = self._answer_refusal
-        self.state._grant_check = self._grant_valid
 
     @param.depends("run_kwargs", watch=True, on_init=True)
     def _check_run_kwargs(self):
@@ -1179,7 +1141,7 @@ class AgentRunner(param.Parameterized):
 
     def _refusal(self, request: ApprovalRequest, user: str | None, args: dict[str, Any] | None, approved: bool) -> str | None:
         policy = self.approval_policy
-        if policy is None:
+        if policy is None or self._own_decision:
             return None
         who = user or "This user"
         if not approved:
@@ -1191,18 +1153,6 @@ class AgentRunner(param.Parameterized):
             except Exception as e:
                 return f"Invalid arguments for {request.tool_name}: {e}"
         return None if policy.can_decide(request, user, final) else f"{who} may not approve this {request.tool_name} call."
-
-    def _grant_valid(self, request: ApprovalRequest) -> bool:
-        policy = self.approval_policy
-        if policy is None:
-            return False
-        # Live revalidation may only narrow what the call's own match offered.
-        rule, clean = self._matches.get(request.tool_call_id, (None, False))
-        if rule is None or not clean or rule not in policy.rules:
-            return False
-        args = self._validated.get(request.tool_call_id, request.args)
-        key = policy.grant_key(request.tool_name, args, self._conversation, tool_def=self._tool_defs.get(request.tool_name))
-        return key is not None and key == request.grant
 
     def _answer_refusal(self, request: QuestionRequest, user: str | None) -> str | None:
         if self.can_answer is None:
@@ -1226,28 +1176,24 @@ class AgentRunner(param.Parameterized):
         request = self.state.approvals.get(event.tool_call_id)
         if request is None or getattr(request, "_decision", None) is not event:
             return
-        if not self._owns(request):
-            return
         future = self._waiters.get(event.tool_call_id)
         if future is None:
             # The run may not have reached its approval handler yet.
-            self._early.setdefault(event.tool_call_id, event)
+            if self.running and event.run_id == self.run_id:
+                self._early.setdefault(event.tool_call_id, event)
         elif not future.done():
             future.set_result(event)
 
     def _on_answer(self, event: ev.QuestionAnswered):
         request = self.state.questions.get(event.tool_call_id)
-        if request is None or getattr(request, "_answer", None) is not event or not self._owns(request):
+        if request is None or getattr(request, "_answer", None) is not event:
             return
         future = self._answer_waiters.get(event.tool_call_id)
         if future is None:
-            self._early_answers.setdefault(event.tool_call_id, event)
+            if self.running and event.run_id == self.run_id:
+                self._early_answers.setdefault(event.tool_call_id, event)
         elif not future.done():
             future.set_result(event)
-
-    def _owns(self, request: ApprovalRequest | QuestionRequest | None) -> bool:
-        # Tool-call ids are only unique within a run, so a request another run holds under the same id is not this one's.
-        return request is not None and self.running and request.run_id is not None and request.run_id == self.run_id
 
     async def _wait_for_answer(self, tool_call_id: str) -> ev.QuestionAnswered:
         if tool_call_id in self._early_answers:
@@ -1303,26 +1249,30 @@ class AgentRunner(param.Parameterized):
             stream._shown.add(call.tool_call_id)
             self.state.apply(requested)
 
-    def _apply_own_decision(self, event: ev.ApprovalResolved | ev.QuestionAnswered):
+    def _apply_own_decision(self, event: ev.ApprovalResolved):
         # Decisions the run itself made (another handler, the timeout, a dead run) are not a person's, so no approvers check.
-        self.state._apply_trusted(event)
+        self._own_decision = True
+        try:
+            self.state.apply(event)
+        finally:
+            self._own_decision = False
 
     async def _decide(self, call: ToolCallPart) -> ev.ApprovalResolved:
         tool_call_id = call.tool_call_id
         request = self.state.approvals.get(tool_call_id)
-        if not self._owns(request):
-            # The state did not admit this run's request, e.g. another run waits on the same id: nobody can decide it.
-            return ev.ApprovalResolved(
-                tool_call_id=tool_call_id, approved=False, reason=_UNADMITTED_MESSAGE, actor="run", run_id=self.run_id,
-            )
-        timeout = request.timeout
+        if request is not None:
+            timeout = request.timeout
+        elif self.approval_policy is not None:
+            timeout = self.approval_policy.timeout_for(call.tool_name, self._validated.get(tool_call_id, call.args_as_dict()))
+        else:
+            timeout = None
         if timeout is None:
             return await self._wait_for_decision(tool_call_id)
         try:
             return await asyncio.wait_for(self._wait_for_decision(tool_call_id), timeout)
         except TimeoutError:
             reason = f"Nobody decided within {_format_timeout(timeout)}."
-            if request.status == "pending":
+            if request is not None and request.status == "pending":
                 self._apply_own_decision(ev.ApprovalResolved(
                     tool_call_id=tool_call_id, approved=False, reason=reason, actor="timeout", run_id=request.run_id,
                 ))
@@ -1365,8 +1315,7 @@ class AgentRunner(param.Parameterized):
         self._token = CancellationToken()
         stream = _PanelEventStream(
             run_id=run_id, thread_id=self.thread_id, agent_name=self.agent.name,
-            input=prompt, user=_session_user(), session_id=_session_id(), conversation_id=self._conversation,
-            tool_defs=self._tool_defs, validated_args=self._validated, matches=self._matches,
+            input=prompt, tool_defs=self._tool_defs, validated_args=self._validated,
             approval_policy=self.approval_policy,
         )
         self._stream = stream
@@ -1420,7 +1369,7 @@ class AgentRunner(param.Parameterized):
     def _close_questions(self, run_id: str, reason: str):
         for question in list(self.state.questions.values()):
             if question.run_id == run_id and question.status == "pending":
-                self._apply_own_decision(ev.QuestionAnswered(
+                self.state.apply(ev.QuestionAnswered(
                     tool_call_id=question.tool_call_id, cancelled=True, reason=reason, actor="run", run_id=run_id,
                 ))
 
@@ -1492,10 +1441,8 @@ class AgentRunner(param.Parameterized):
     @param.depends("messages", watch=True)
     def _restart_transcript(self):
         # History assigned from outside, e.g. restored with load_messages or cleared, starts the transcript anew.
-        # It is another conversation, so what was approved for the chat ends.
         if not getattr(self, "_own_update", False):
             self.transcript = list(self.messages)
-            self._conversation = _new_id("conv-")
 
     def unavailable_reason(self, model: Any) -> str | None:
         """
@@ -1526,12 +1473,8 @@ class AgentRunner(param.Parameterized):
             self._token.cancel()
 
     def clear(self):
-        """
-        Forget the message history so the next run starts a new
-        conversation, which ends what was approved for the chat.
-        """
+        """Forget the message history so the next run starts a new conversation."""
         self.messages = []
-        self._conversation = _new_id("conv-")
 
     def close(self):
         self.cancel()

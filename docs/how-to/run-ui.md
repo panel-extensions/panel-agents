@@ -224,26 +224,13 @@ With `queue_while_running=True` questions sent while an answer runs wait in orde
 What a run waits on, a held tool call or a clarifying question, is decided in a `PendingDock` on top of the chat's input, so it cannot scroll out of view. The dock shows the oldest item with a "1 of N" stepper when several wait; an approval shows what the call does and its arguments (editable) above Deny and Approve, and the input's text becomes the reason sent with the decision. The tool call keeps one line in the timeline: what it waits for while pending, and once settled the outcome, who decided and when. A call the run closed when it stopped reads "Not decided".
 
 ```python
-from panel_agents import AgentChat, ApprovalPolicy, ApprovalRule
+from panel_agents import AgentChat, ApprovalPolicy
 from panel_agents.adapters.pydantic_ai import AgentRunner
 
-# A mark only the app can make: MCP servers and other toolsets cannot name this object.
-TRUSTED = object()
-
-@agent.tool_plain(metadata={"chat_grant": TRUSTED})
-def post_message(channel: str, text: str) -> str:
-    ...
-
-policy = ApprovalPolicy(
-    ["delete_*", ApprovalRule("post_message", allow_for_chat=True)],
-    grantable=lambda name, tool_def: tool_def is not None and (tool_def.metadata or {}).get("chat_grant") is TRUSTED,
-)
-runner = AgentRunner(agent, approval_policy=policy)
+runner = AgentRunner(agent, approval_policy=ApprovalPolicy(["post_message", "delete_*"]))
 chat = AgentChat(runner=runner, tool_labels={"post_message": "Post to Slack"})
 ```
 
-`allow_for_chat=True` adds "Allow for this chat" to the dock's ⋯ menu; once chosen, later calls falling under the same rule run without asking until the conversation ends (`AgentRunner.clear()` or assigning `AgentRunner.messages` starts a new one). It is only allowed on a rule naming one tool exactly, so every tool is opted in on its own, never through a pattern such as `"post_*"`; leave it off for tools that save, delete, share or publish. The policy's `grantable` hook must also accept the tool, from a mark the app itself put on the tools it trusts, such as the metadata above, rather than the tool's name or `ToolDefinition.kind`, which an MCP server's tools share with local ones; anything unmarked stays unapproved for the chat, and without the hook no tool can be. Editing the arguments, a `when` predicate that fails, or a replaced policy or rule all bring the question back. The grant is recorded on the `ApprovalResolved` event and scoped to the conversation in `RunStarted.conversation_id`, so a replayed chat knows it too without carrying it into a later conversation (`RunState.chat_grants`).
-
-Only the person who asked for a run decides what it waits on, in the dock, the cards, the drawer and `RunState.resolve_approval`, `answer_question` and `cancel_question` alike; others see it read-only with "Waiting for …". `AgentRunner` records who asked from `pn.state.user`, and the comparison is exact: a run nobody signed in for is decided by an anonymous user only, and only from the browser session that started it, so visitors of an app without sign-in cannot decide each other's runs. A run whose events name neither user nor session belongs to the session that applied its `RunStarted`, and to nobody in a browser when that happened outside one. The runner applies the same check to `ApprovalResolved` and `QuestionAnswered` events applied to the state directly; a decision it refuses is neither kept in the event log nor recorded, so a replayed chat shows only the decisions that counted. Set `RunState.decided_by = "anyone"` where someone else decides, e.g. a rule whose `approvers` are admins, or app code deciding on the requester's behalf. A custom or None `approval_factory` or `question_factory` keeps those items inside the tool calls, and `dock_pending=False` keeps them all there.
+Who may decide follows the runner's approval policy and the chat's `can_approve` and `can_answer` hooks, as in the cards; anyone else sees the docked item without its controls. A custom or None `approval_factory` or `question_factory` keeps those items inside the tool calls, and `dock_pending=False` keeps them all there.
 
 An `AgentDrawer` floats the same notices at the bottom centre of the page while it is closed. For a page with no chat on screen, place a stack yourself with `NoticeStack(placement="detached")`, or one that follows another with `NoticeStack(source=chat.notices, placement="detached")`.

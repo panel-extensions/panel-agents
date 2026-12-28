@@ -428,12 +428,11 @@ class ToolCallCard(Viewer):
         self._header.object = f'<div class="{cls}">{"".join(parts)}</div>'
 
     def _record_header(self, label: str | None, name: str) -> str:
-        from ..state import _session_user
         from .pending_dock import decision_record
 
         call = self.call
         request = call.approval if call.approval is not None else call.question
-        record = decision_record(request, self.state, _session_user())
+        record = decision_record(request)
         title = f'<span class="tc-label-text">{escape(label)}<span class="tc-sr"> ({name})</span></span>' if label else f'<span class="tc-name">{name}</span>'
         detail = "" if self.redacted else record.detail
         if not detail and request.status == "pending" and label is None and not self.redacted:

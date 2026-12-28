@@ -690,7 +690,12 @@ def test_a_message_sent_before_a_new_conversation_is_not_sent_into_it(monkeypatc
     assert sent == [] and chat.queued == []
 
 
-def test_the_first_message_of_a_new_conversation_runs_once_after_an_old_send_returns(monkeypatch):
+class _Failed(Exception):
+    pass
+
+
+@pytest.mark.parametrize("ending", ["returns", "raises", "is cancelled"])
+def test_the_first_message_of_a_new_conversation_runs_once_after_an_old_send_ends(monkeypatch, ending):
     sent, tasks = [], []
 
     async def scenario():
@@ -700,6 +705,8 @@ def test_the_first_message_of_a_new_conversation_runs_once_after_an_old_send_ret
             sent.append(text)
             if text == "A":
                 await release.wait()
+                if ending == "raises":
+                    raise _Failed
 
         drawer, chat, state = _drawer_chat(
             monkeypatch, callback, execute=lambda fn: tasks.append(asyncio.get_running_loop().create_task(fn())),
@@ -713,9 +720,13 @@ def test_the_first_message_of_a_new_conversation_runs_once_after_an_old_send_ret
 
         drawer.new_conversation()
         await chat.submit("fresh")
+        if ending == "is cancelled":
+            tasks[0].cancel()
         release.set()
         while not all(task.done() for task in tasks):
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if ending == "raises":
+            assert isinstance(tasks[0].exception(), _Failed)
         return chat
 
     chat = asyncio.run(scenario())

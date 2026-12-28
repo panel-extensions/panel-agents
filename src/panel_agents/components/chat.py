@@ -319,8 +319,7 @@ class AgentChat(Viewer):
         call, pointing at the dock while it waits and recording the
         decision once made. While an approval waits, the input's text is
         the reason sent with the decision; what was typed before comes
-        back afterwards. Who may decide follows ``RunState.decided_by``.
-        Approvals stay in their cards when ``approval_factory`` is not
+        back afterwards. Approvals stay in their cards when ``approval_factory`` is not
         the default one, and questions when ``question_factory`` is not,
         so a custom or None factory keeps working. A readonly chat has no
         input and keeps them in the timeline.""")
@@ -783,14 +782,20 @@ class AgentChat(Viewer):
     async def _run_next(self, epoch: int | None = None):
         # One at a time: a callback that never starts a run still sends the next once it returns.
         epoch = self._epoch if epoch is None else epoch
-        while not self._dispatching and epoch == self._epoch and (text := self._pop_next()) is not None:
-            self._dispatching = True
-            try:
-                await self._dispatch(text)
-            finally:
-                self._dispatching = False
-        # A reset during the send leaves this drain behind; what the new conversation queued meanwhile goes next.
-        self._advance()
+        drained = False
+        try:
+            while not self._dispatching and epoch == self._epoch and (text := self._pop_next()) is not None:
+                self._dispatching = True
+                try:
+                    await self._dispatch(text)
+                finally:
+                    self._dispatching = False
+            drained = True
+        finally:
+            # A reset during the send leaves this drain behind, even when the old send failed or was cancelled; what
+            # the new conversation queued meanwhile goes next.
+            if drained or epoch != self._epoch:
+                self._advance()
 
     def _advance(self):
         if self._dispatching or self._pop_next(peek=True) is None:

@@ -22,7 +22,7 @@ class RunQuery(BaseModel):
 
 
 def make_state():
-    state = RunState(decided_by="anyone", flush_interval=0)
+    state = RunState(flush_interval=0)
     state.apply_many([
         ev.RunStarted(run_id="r"),
         ev.ToolCallStart(tool_call_id="t1", tool_name="run_query", run_id="r"),
