@@ -54,10 +54,12 @@ class ApprovalRule:
         None uses the policy's ``timeout``.
     allow_for_chat
         Whether the person deciding a call may approve the tool for the
-        rest of the chat ("Allow for this chat" in the chat's approval
-        menu), after which its calls under this rule run without asking.
-        Off by default; leave it off for tools that save, delete, share or
-        publish, whose every call deserves a look.
+        rest of the conversation ("Allow for this chat" in the chat's
+        approval menu), after which its calls under this same rule run
+        without asking until the conversation ends. Off by default and
+        only allowed on a rule naming one tool exactly, never a pattern,
+        so each tool is opted in on its own; leave it off for tools that
+        save, delete, share or publish, whose every call deserves a look.
     """
 
     tool: str
@@ -75,19 +77,25 @@ class ApprovalRule:
     def __post_init__(self):
         if self.timeout is not None and self.timeout <= 0:
             raise ValueError(f"timeout must be a positive number of seconds, not {self.timeout!r}.")
+        if self.allow_for_chat and any(c in self.tool for c in "*?["):
+            raise ValueError(f"allow_for_chat needs a rule naming one tool exactly, not the pattern {self.tool!r}.")
         if self.labels is not None:
             object.__setattr__(self, "labels", FrozenLabels(check_labels(self.labels)))
 
     def matches(self, tool_name: str, args: dict[str, Any] | None = None) -> bool:
         """Whether a call to ``tool_name`` with ``args`` needs approval under this rule."""
+        return self._match(tool_name, args)[0]
+
+    def _match(self, tool_name: str, args: dict[str, Any] | None) -> tuple[bool, bool]:
+        """Whether the rule matches, and whether it did so without its ``when`` failing."""
         if not fnmatch.fnmatchcase(tool_name, self.tool):
-            return False
+            return False, True
         if self.when is None:
-            return True
+            return True, True
         try:
-            return bool(self.when(dict(args or {})))
+            return bool(self.when(dict(args or {}))), True
         except Exception:
-            return True
+            return True, False
 
     def permits(self, request: ApprovalRequest, user: str | None) -> bool:
         """Whether ``user`` may approve or deny ``request``."""
@@ -146,16 +154,38 @@ class ApprovalPolicy:
         return next((rule for rule in self.rules if rule.matches(tool_name, args)), None)
 
     def requires_approval(
-        self, tool_name: str, args: dict[str, Any] | None = None, *, allowed_tools: Collection[str] = (),
+        self, tool_name: str, args: dict[str, Any] | None = None, *,
+        grants: Collection[str] = (), scope: str | None = None,
     ) -> bool:
         """
         Whether a call to ``tool_name`` with ``args`` must be approved before
-        it runs. ``allowed_tools`` are the tools approved for the rest of the
-        chat (``RunState.allowed_tools``); they need no approval under a
-        rule with ``allow_for_chat``.
+        it runs. ``grants`` are the approvals given for the rest of the
+        conversation ``scope`` (``RunState.chat_grants``); a call needs no
+        approval when its rule's ``grant_key`` is among them.
         """
-        rule = self.rule_for(tool_name, args)
-        return rule is not None and not (rule.allow_for_chat and tool_name in allowed_tools)
+        if self.rule_for(tool_name, args) is None:
+            return False
+        key = self.grant_key(tool_name, args, scope)
+        return key is None or key not in grants
+
+    def grant_key(self, tool_name: str, args: dict[str, Any] | None = None, scope: str | None = None) -> str | None:
+        """
+        What approving a call "for this chat" grants: the conversation
+        ``scope`` and the exact rule the call falls under, so the grant
+        covers neither another rule, a changed policy nor a later
+        conversation. None when the call cannot be approved for the chat:
+        no scope, its rule lacks ``allow_for_chat``, or its ``when`` failed.
+        """
+        if scope is None:
+            return None
+        for index, rule in enumerate(self.rules):
+            matched, clean = rule._match(tool_name, args)
+            if not matched:
+                continue
+            if not (clean and rule.allow_for_chat and rule.tool == tool_name):
+                return None
+            return "\x1f".join((scope, str(index), rule.tool, _identity(rule.when), _identity(rule.approvers)))
+        return None
 
     def can_approve(self, request: ApprovalRequest, user: str | None) -> bool:
         """
@@ -186,6 +216,14 @@ def _with_args(request: ApprovalRequest, args: dict[str, Any]) -> ApprovalReques
         schema=request.schema, description=request.description, run_id=request.run_id,
         labels=request.labels,
     )
+
+
+def _identity(value: Any) -> str:
+    if value is None:
+        return ""
+    if callable(value):
+        return f"{getattr(value, '__module__', '')}.{getattr(value, '__qualname__', type(value).__qualname__)}"
+    return ",".join(sorted(map(str, value)))
 
 
 __all__ = ["ApprovalPolicy", "ApprovalRule"]

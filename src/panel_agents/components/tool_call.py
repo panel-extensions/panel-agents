@@ -204,6 +204,23 @@ def _truncate(value: Any, max_chars: int = 20_000, max_items: int = 1_000) -> tu
     return value, None
 
 
+
+def resolve_label(label: Any, args: dict[str, Any], redacted: bool = False) -> str | None:
+    """
+    A tool's label for a call with ``args``: the string, or what the callable
+    returns for the arguments, which a ``redacted`` view must not show.
+    None when there is none or it could not be made.
+    """
+    if callable(label):
+        if redacted:
+            return None
+        try:
+            label = label(dict(args))
+        except Exception:
+            return None
+    return label if isinstance(label, str) and label.strip() else None
+
+
 class ToolCallCard(Viewer):
     """
     Collapsible card for one tool call, bound to a ``ToolCallState``.
@@ -258,12 +275,12 @@ class ToolCallCard(Viewer):
         if it raises or returns anything but a non-empty string the header
         shows the tool name and arguments as without a label.""")
 
-    docked = param.Boolean(default=False, doc="""
-        Whether the call's approval or questions are decided elsewhere,
-        e.g. in ``AgentChat``'s composer. The card then reads as one line,
-        saying what the call waits for and, once settled, who decided
-        what and when; its body keeps the arguments and the result.""")
-
+    docked = param.ListSelector(default=[], objects=["approval", "question"], doc="""
+        Which of the call's pending items are decided elsewhere, e.g. in
+        ``AgentChat``'s composer: ``"approval"``, ``"question"`` or both.
+        The card then reads as one line, saying what the call waits for
+        and, once settled, who decided what and when; its body keeps the
+        arguments and the result.""")
     redacted = param.Boolean(default=False, constant=True, doc="""
         Whether to show which tool ran, its status and duration without
         its arguments, result or error message, e.g. for a viewer who may
@@ -363,25 +380,18 @@ class ToolCallCard(Viewer):
         self._update_header()
 
     def _decided_elsewhere(self) -> bool:
-        return self.docked and (self.call.approval is not None or self.call.question is not None)
+        call, docked = self.call, self.docked
+        return (call.approval is not None and "approval" in docked) or (call.question is not None and "question" in docked)
 
     def _expands(self) -> bool:
         status = self.call.status
-        if status in ("awaiting_approval", "awaiting_answer") and self.docked:
+        if (status == "awaiting_approval" and "approval" in self.docked) or (status == "awaiting_answer" and "question" in self.docked):
             return False
         return status in _EXPAND_ON
 
     def resolved_label(self) -> str | None:
         """The label of the call, or None when there is none or it could not be made."""
-        label = self.label
-        if callable(label) and self.redacted:
-            return None
-        if callable(label):
-            try:
-                label = label(dict(self.call.args))
-            except Exception:
-                return None
-        return label if isinstance(label, str) and label.strip() else None
+        return resolve_label(self.label, self.call.args, redacted=self.redacted)
 
     @param.depends("label", watch=True)
     def _update_header(self, *_):
@@ -418,11 +428,12 @@ class ToolCallCard(Viewer):
         self._header.object = f'<div class="{cls}">{"".join(parts)}</div>'
 
     def _record_header(self, label: str | None, name: str) -> str:
-        from .pending_dock import _current_user, decision_record
+        from ..state import _session_user
+        from .pending_dock import decision_record
 
         call = self.call
         request = call.approval if call.approval is not None else call.question
-        record = decision_record(request, self.state, _current_user())
+        record = decision_record(request, self.state, _session_user())
         title = f'<span class="tc-label-text">{escape(label)}<span class="tc-sr"> ({name})</span></span>' if label else f'<span class="tc-name">{name}</span>'
         detail = "" if self.redacted else record.detail
         if not detail and request.status == "pending" and label is None and not self.redacted:
@@ -453,7 +464,7 @@ class ToolCallCard(Viewer):
 
     def _awaiting_approval(self) -> bool:
         request = self.call.approval
-        return request is not None and request.status == "pending" and self.approval_factory is not None and not self.docked
+        return request is not None and request.status == "pending" and self.approval_factory is not None and "approval" not in self.docked
 
     def _update_status(self, *_):
         self._step.status = _STEP_STATUS[self.call.status]
@@ -532,7 +543,7 @@ class ToolCallCard(Viewer):
     def _update_approval(self, *_):
         request: ApprovalRequest | None = self.call.approval
         self._update_args()
-        if request is None or request.status != "pending" or self.docked:
+        if request is None or request.status != "pending" or "approval" in self.docked:
             self._approval.param.update(objects=[], visible=False)
             if request is not None:
                 self._update_header()
@@ -567,11 +578,11 @@ class ToolCallCard(Viewer):
         if request is None:
             self._question.param.update(objects=[], visible=False)
             return
-        if self.docked and request.status == "pending" and request.answerable:
+        if "question" in self.docked and request.status == "pending" and request.answerable:
             self._question.param.update(objects=[], visible=False)
             self._update_header()
             return
-        factory = None if self.redacted or self.docked else self.question_factory
+        factory = None if self.redacted or "question" in self.docked else self.question_factory
         current = self._question_card
         if current is not None and getattr(current, "request", None) is request and (
             request.status != "pending" or self._question_factory_used is factory

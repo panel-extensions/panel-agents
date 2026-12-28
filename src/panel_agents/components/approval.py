@@ -343,10 +343,16 @@ class ApprovalCard(Viewer):
             self._pending_view, variant="outlined", sizing_mode="stretch_width", margin=(6, 0),
         )
         self._sync_embedded()
-        self.request.param.watch(self._on_status, "status")
+        self._watcher = self.request.param.watch(self._on_status, "status")
         self._reason.param.watch(lambda e: self._update_controls(), "value_input")
         self._update_controls()
         self._on_status()
+
+    def release(self):
+        """Stop following the request, e.g. when the view showing the card is cleared."""
+        if self._watcher is not None:
+            self.request.param.unwatch(self._watcher)
+            self._watcher = None
 
     @param.depends("embedded", "show_actions", watch=True)
     def _sync_embedded(self):
@@ -415,6 +421,8 @@ class ApprovalCard(Viewer):
 
     def _allows(self, args: dict[str, Any]) -> bool:
         request = self.request
+        if self.state is not None and self.state.requester_refusal(request, self.current_user):
+            return False
         check = getattr(self.state, "_decision_check", None)
         if args is not request.args and check is not None and check(request, self.current_user, args, True):
             # The runner validates edits with the tool's own validator before the policy sees them.
@@ -469,6 +477,8 @@ class ApprovalCard(Viewer):
         """The policy message; ``markdown`` escapes the labels for the alert, while errors are escaped as a whole."""
         if self.policy_message is not None:
             return self.policy_message
+        if self.state is not None and (refusal := self.state.requester_refusal(self.request, self.current_user)):
+            return _escape_markdown(refusal) if markdown else refusal
         verbs = f"{_lower(labels['approve'])} or {_lower(labels['deny'])}"
         return f"You are not permitted to {_escape_markdown(verbs) if markdown else verbs} this tool call."
 

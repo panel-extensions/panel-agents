@@ -25,7 +25,7 @@ import json
 
 import panel as pn
 
-from panel_agents import AgentChat, Notice, RunState
+from panel_agents import AgentChat, ApprovalPolicy, ApprovalRule, Notice, RunState
 from panel_agents import events as ev
 
 pn.extension()
@@ -35,7 +35,8 @@ def app():
     # Built per session in a closure: the run keeps going after the served module is gone.
     state = RunState(flush_interval=0)
     ids = itertools.count()
-    allowed: set[str] = set()
+    policy = ApprovalPolicy([ApprovalRule("slack_post_message", allow_for_chat=True), "send_email"])
+    conversation = "demo"
 
 
     def asker() -> str | None:
@@ -46,7 +47,7 @@ def app():
         n = next(ids)
         run = f"run-{n}"
         state.apply_many([
-            ev.RunStarted(run_id=run, user=asker()),
+            ev.RunStarted(run_id=run, user=asker(), conversation_id=conversation),
             ev.TextMessageStart(message_id=f"u-{n}", role="user", run_id=run),
             ev.TextMessageContent(message_id=f"u-{n}", delta=text, run_id=run),
             ev.TextMessageEnd(message_id=f"u-{n}", run_id=run),
@@ -83,24 +84,23 @@ def app():
     async def post_to_slack(run: str):
         call(run, "query", {"table": "wind_turbines", "since": 2022}, result="3 rows")
         approvals = []
-        for tool, args, description, flexible in [
+        for tool, args, description in [
             ("slack_post_message", {"channel": "#wind-ops", "text": "Texas leads with 9.4 GW added since 2022."},
-             "Post a message to a Slack channel.", True),
-            ("send_email", {"to": "dana@example.com", "subject": "Top 3 states by additions"}, "Send an email.", False),
+             "Post a message to a Slack channel."),
+            ("send_email", {"to": "dana@example.com", "subject": "Top 3 states by additions"}, "Send an email."),
         ]:
             call_id = call(run, tool, args)
-            if tool in allowed:
+            if not policy.requires_approval(tool, args, grants=state.chat_grants, scope=conversation):
                 state.apply(ev.ToolCallResult(tool_call_id=call_id, content="done", run_id=run))
                 continue
             state.apply(ev.ApprovalRequested(
-                tool_call_id=call_id, tool_name=tool, args=args, description=description, run_id=run, allow_for_chat=flexible,
+                tool_call_id=call_id, tool_name=tool, args=args, description=description, run_id=run,
+                grant=policy.grant_key(tool, args, conversation),
             ))
             approvals.append(call_id)
         await settled(*approvals)
         for call_id in approvals:
             request = state.approvals[call_id]
-            if request.for_chat:
-                allowed.add(request.tool_name)
             if request.status == "approved":
                 state.apply(ev.ToolCallResult(tool_call_id=call_id, content="done", run_id=run))
         done = [state.approvals[c].tool_name for c in approvals if state.approvals[c].status == "approved"]

@@ -458,7 +458,7 @@ def test_agent_chat_queued_question_keeps_its_mentions_only(monkeypatch):
     assert [m.label for m in chat.mentions] == ["TableB"]
 
 
-def test_agent_chat_stop_drops_the_queued_question(monkeypatch):
+def test_agent_chat_stop_pauses_the_queued_questions(monkeypatch):
     class Runner:
         def __init__(self, state):
             self.state, self.runs = state, []
@@ -481,12 +481,33 @@ def test_agent_chat_stop_drops_the_queued_question(monkeypatch):
     chat._on_stop()
 
     assert runner.runs == []
-    assert chat.queued == []
-    assert chat.notices.items == []
+    assert chat.paused and chat.queued == ["queued before stop"]
+    row = chat.notices.items[0]
+    assert row["title"] == "Paused: queued before stop"
+    assert [a["label"] for a in row["actions"]] == ["Send", "Edit"]
+
+    _send(chat.notices, "action", row["id"], action=0)
+    assert runner.runs == ["queued before stop"] and not chat.paused and chat.queued == []
+
+
+def _run_starting_chat(monkeypatch):
+    import panel as pn
+
+    sent = []
+    state = RunState()
+
+    def callback(text):
+        sent.append(text)
+        state.running = True
+
+    chat = AgentChat(state=state, callback=callback, add_user_message=False, queue_while_running=True)
+    monkeypatch.setattr(pn.state, "execute", lambda fn: asyncio.run(fn()))
+    state.running = True
+    return chat, state, sent
 
 
 def test_agent_chat_sends_queued_questions_one_run_at_a_time(monkeypatch):
-    chat, state, sent = _queued_chat(monkeypatch)
+    chat, state, sent = _run_starting_chat(monkeypatch)
     asyncio.run(chat.submit("first"))
     asyncio.run(chat.submit("second"))
 
@@ -494,10 +515,31 @@ def test_agent_chat_sends_queued_questions_one_run_at_a_time(monkeypatch):
     assert sent == ["first"]
     assert chat.queued == ["second"]
 
-    state.running = True
     state.running = False
     assert sent == ["first", "second"]
     assert chat.queued == []
+
+
+def test_agent_chat_sends_the_queue_on_after_a_callback_that_starts_no_run(monkeypatch):
+    chat, state, sent = _queued_chat(monkeypatch)
+    for text in ("a", "b", "c"):
+        asyncio.run(chat.submit(text))
+    state.running = False
+    assert sent == ["a", "b", "c"] and chat.queued == []
+
+
+def test_agent_chat_dismissing_the_edited_head_sends_the_rest(monkeypatch):
+    chat, state, sent = _run_starting_chat(monkeypatch)
+    asyncio.run(chat.submit("draft"))
+    asyncio.run(chat.submit("then this"))
+    chat.edit_queued(0)
+    state.running = False
+    assert sent == []
+
+    _send(chat.notices, "dismiss", chat.notices.items[0]["id"])
+
+    assert sent == ["then this"] and chat.queued == []
+    assert chat.feed._widget.value_input == ""
 
 
 def test_agent_chat_removes_one_queued_question_by_its_row():

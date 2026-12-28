@@ -28,7 +28,7 @@ pydantic-ai-harness is optional. `AgentRunner` recognizes the tool by its name, 
 
 ## Restrict who answers
 
-By default anyone who sees the card can answer. Pass `AgentRunner(agent, can_answer=...)` a `(request, user) -> bool` hook to restrict it: `RunState.answer_question` and `cancel_question` then raise `PermissionError` for other users, and `AgentChat` and `AgentDrawer` follow the runner's hook, showing those users the questions read-only. `QuestionCard`, `ApprovalQueue`, `AgentChat` and `AgentDrawer` also take a `can_answer` of their own. An `ApprovalPolicy` does not cover questions, so an app that restricts approvals should set `can_answer` too:
+By default only the person who asked for the run can answer (`RunState.decided_by`, see the run UI how-to); anyone else sees the card read-only. Pass `AgentRunner(agent, can_answer=...)` a `(request, user) -> bool` hook to restrict it: `RunState.answer_question` and `cancel_question` then raise `PermissionError` for other users, and `AgentChat` and `AgentDrawer` follow the runner's hook, showing those users the questions read-only. `QuestionCard`, `ApprovalQueue`, `AgentChat` and `AgentDrawer` also take a `can_answer` of their own. An `ApprovalPolicy` does not cover questions, so an app that restricts approvals should set `can_answer` too:
 
 ```python
 runner = AgentRunner(agent, approval_policy=policy, can_answer=lambda request, user: user in {"alice", "bob"})
@@ -36,7 +36,7 @@ runner = AgentRunner(agent, approval_policy=policy, can_answer=lambda request, u
 
 ## Where questions show
 
-- In `AgentChat`, inside the tool call's card, which opens while it waits. The call is never folded into a group of finished steps, so the question and its answer stay in the conversation. Set `question_factory=None` to show questions read-only, or pass your own `(request, state) -> Viewable`. A `readonly` chat never answers.
+- In `AgentChat`, docked on top of the input one question at a time, while the tool call keeps one line recording the answer. The call is never folded into a group of finished steps, so the question and its answer stay in the conversation. Set `question_factory=None` to show questions read-only inside the tool call's card, or pass your own `(request, state) -> Viewable`, which is shown there too. A `readonly` chat never answers.
 - In `ApprovalQueue` and the approvals view of `AgentDrawer`, after the pending approvals. The queue's count and the drawer's badge and "actions wait for you" bar include them. `ApprovalQueue(show_questions=False)` leaves them out.
 - In `SpanView` and `RunTrace`, with their answers; a redacted view shows only whether they were answered.
 

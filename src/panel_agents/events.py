@@ -58,6 +58,8 @@ class RunStarted(Event):
     input: Any = None
     user: str | None = None
     """Who asked for the run, when the app knows."""
+    conversation_id: str | None = None
+    """The conversation the run continues; approvals for the chat end when it changes."""
 
 
 @dataclass(kw_only=True)
@@ -268,8 +270,9 @@ class ApprovalRequested(Event):
     """Why the call needs approval, when a guardrail rather than the policy asked for it."""
     timeout: float | None = None
     """Seconds after which the call is denied if nobody has decided it."""
-    allow_for_chat: bool = False
-    """Whether the person may approve this tool for the rest of the chat, see ``ApprovalRule.allow_for_chat``."""
+    grant: str | None = None
+    """What approving the call for the rest of the conversation grants, see
+    ``ApprovalPolicy.grant_key``; None when it cannot be approved for the chat."""
 
 
 @dataclass(kw_only=True)

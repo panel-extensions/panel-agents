@@ -157,12 +157,13 @@ async def test_submit_ignored_while_running():
 
 def test_approval_factory_reaches_cards():
     state = RunState(flush_interval=0)
-    chat = AgentChat(state, approval_factory=lambda request, run_state: pn.pane.Markdown(request.tool_name), dock_pending=False)
+    chat = AgentChat(state, approval_factory=lambda request, run_state: pn.ui.Markdown(request.tool_name))
     state.apply(ev.ApprovalRequested(tool_call_id="t1", tool_name="drop_table"))
     card = chat.view_for(state.tool_calls["t1"])
     assert card._approval[0].object == "drop_table"
     chat.approval_factory = None
     assert isinstance(card._approval[0], pmui.Alert)
+    assert chat.pending_dock.current is None
 
 
 @pytest.mark.parametrize("readonly", [True, False])

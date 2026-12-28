@@ -144,6 +144,13 @@ class QuestionCard(Viewer):
         Whether the form starts with "Question for you", e.g. off where the
         host, such as ``PendingDock``, titles it already.""")
 
+    one_at_a_time = param.Boolean(default=False, constant=True, doc="""
+        Whether several questions are asked one after another, with Back
+        and Next, rather than all at once; Send follows the last.""")
+
+    question_index = param.Integer(default=0, bounds=(0, None), doc="""
+        The question shown when ``one_at_a_time`` is set.""")
+
     readonly = param.Boolean(default=False, constant=True, doc="""
         Whether pending questions are shown without the inputs answering
         them, e.g. in a view of the run rather than the chat.""")
@@ -178,6 +185,15 @@ class QuestionCard(Viewer):
             label="Skip", color="primary", variant="text", size="small", margin=(4, 4),
             on_click=lambda e: self.cancel(), css_classes=["question-skip"],
         )
+        self._back = pmui.Button(
+            label="Back", variant="text", size="small", margin=(4, 4), css_classes=["question-back"],
+            on_click=lambda e: self.step(-1),
+        )
+        self._next = pmui.Button(
+            label="Next", color="primary", variant="contained", size="small", disable_elevation=True, margin=(4, 4),
+            on_click=lambda e: self.step(1), css_classes=["question-next"],
+        )
+        self._views: list = []
         self._error = pmui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(4, 4))
         self._title = pmui.Row(
             pmui.Typography("Question for you" if len(questions) < 2 else f"{len(questions)} questions for you",
@@ -206,6 +222,8 @@ class QuestionCard(Viewer):
     def permitted(self) -> bool:
         """Whether the current user may answer, by this card's ``can_answer`` and the runner's."""
         request, user = self.request, self.current_user
+        if self.state is not None and self.state.requester_refusal(request, user):
+            return False
         check = getattr(self.state, "_answer_check", None)
         if check is not None and check(request, user):
             return False
@@ -235,7 +253,30 @@ class QuestionCard(Viewer):
         return next(f for f in self._fields if f.header == header)
 
     def _update_controls(self):
-        self._send.disabled = any(a is None for a in self.answers)
+        answers = self.answers
+        self._send.disabled = any(a is None for a in answers)
+        if self._stepped():
+            index = min(self.question_index, len(answers) - 1)
+            last = index == len(answers) - 1
+            self._next.param.update(visible=not last, disabled=answers[index] is None)
+            self._back.visible = index > 0
+            self._send.visible = last
+            for i, view in enumerate(self._views):
+                view.visible = i == index
+        else:
+            self._next.visible = self._back.visible = False
+
+    def _stepped(self) -> bool:
+        return self.one_at_a_time and len(self._fields) > 1
+
+    def step(self, delta: int):
+        """Show the next (1) or previous (-1) question when they are asked one at a time."""
+        if self._stepped():
+            self.question_index = max(0, min(len(self._fields) - 1, self.question_index + delta))
+
+    @param.depends("question_index", watch=True)
+    def _on_question_index(self):
+        self._update_controls()
 
     def submit(self) -> bool:
         """Send the answers to the agent. Returns whether they were accepted."""
@@ -244,7 +285,7 @@ class QuestionCard(Viewer):
             self.error = "Answer every question first, or skip."
             return False
         if not self.permitted:
-            self.error = self.policy_message
+            self.error = self._refusal_text()
             return False
         try:
             self.state.answer_question(self.request.tool_call_id, answers, user=self.current_user)
@@ -257,7 +298,7 @@ class QuestionCard(Viewer):
     def cancel(self) -> bool:
         """Decline to answer; the agent is told the person skipped the questions."""
         if not self.permitted:
-            self.error = self.policy_message
+            self.error = self._refusal_text()
             return False
         try:
             self.state.cancel_question(self.request.tool_call_id, user=self.current_user)
@@ -266,6 +307,10 @@ class QuestionCard(Viewer):
             return False
         self.error = ""
         return True
+
+    def _refusal_text(self) -> str:
+        refusal = self.state.requester_refusal(self.request, self.current_user) if self.state is not None else None
+        return refusal or self.policy_message
 
     @param.depends("error", watch=True)
     def _show_error(self):
@@ -291,7 +336,7 @@ class QuestionCard(Viewer):
         if not request.answerable:
             text = "Waiting for the run's answerer."
         elif answerable and not permitted:
-            text = self.policy_message
+            text = self._refusal_text()
         else:
             text = "Waiting for an answer."
         if self.redacted:
@@ -300,11 +345,16 @@ class QuestionCard(Viewer):
         else:
             if permitted and self._form is None:
                 numbered = len(self._fields) > 1
-                actions = pmui.Row(pn.Spacer(sizing_mode="stretch_width"), self._skip, self._send, sizing_mode="stretch_width", margin=0)
-                self._form = pmui.Column(
-                    *([self._title] if self.show_title else []), *(f.view(numbered) for f in self._fields), self._error, actions,
+                actions = pmui.Row(
+                    pn.Spacer(sizing_mode="stretch_width"), self._skip, self._back, self._next, self._send,
                     sizing_mode="stretch_width", margin=0,
                 )
+                self._views = [f.view(numbered) for f in self._fields]
+                self._form = pmui.Column(
+                    *([self._title] if self.show_title else []), *self._views, self._error, actions,
+                    sizing_mode="stretch_width", margin=0,
+                )
+                self._update_controls()
             if self._form is not None:
                 self._form.visible = permitted
             self._notice.object = _escape_markdown(text)

@@ -686,7 +686,7 @@ class _RunCapability(AbstractCapability[Any]):
                 runner._validated[ctx.tool_call_id] = validated
             policy = runner.approval_policy
             return policy is not None and policy.requires_approval(
-                tool_def.name, validated, allowed_tools=runner.state.allowed_tools,
+                tool_def.name, validated, grants=runner.state.chat_grants, scope=runner._conversation,
             )
 
         return _RecordingApprovalToolset(toolset, needs_approval, runner=runner)
@@ -818,6 +818,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     agent_name: str | None = None
     input: Any = None
     user: str | None = None
+    conversation_id: str | None = None
     tool_defs: dict[str, ToolDefinition] = field(default_factory=dict)
     validated_args: dict[str, dict[str, Any]] = field(default_factory=dict)
     approval_policy: ApprovalPolicy | None = None
@@ -851,6 +852,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
     async def before_stream(self) -> AsyncIterator[ev.Event]:
         yield ev.RunStarted(
             run_id=self.run_id, thread_id=self.thread_id, agent_name=self.agent_name, input=self.input, user=self.user,
+            conversation_id=self.conversation_id,
         )
 
     async def after_stream(self) -> AsyncIterator[ev.Event]:
@@ -941,7 +943,7 @@ class _PanelEventStream(UIEventStream[None, ev.Event, Any, Any]):
             labels=dict(rule.labels) if rule is not None and rule.labels else None,
             reason=f"{guardrail['name']}: {guardrail['message']}" if guardrail else None,
             timeout=self.approval_policy.timeout_for(call.tool_name, args) if self.approval_policy else None,
-            allow_for_chat=bool(rule is not None and rule.allow_for_chat),
+            grant=self.approval_policy.grant_key(call.tool_name, args, self.conversation_id) if self.approval_policy else None,
         ))
 
     async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[ev.Event]:
@@ -1124,6 +1126,7 @@ class AgentRunner(param.Parameterized):
         self._capability: _RunCapability | None = None
         self._stream: _PanelEventStream | None = None
         self._own_decision = False
+        self._conversation = _new_id("conv-")
         self._trace_listeners: list[ModelTraceRecorder] = []
         self._unsubscribe = self.state.subscribe(self._on_event)
         self.state._decision_check = self._refusal
@@ -1321,7 +1324,7 @@ class AgentRunner(param.Parameterized):
         self._token = CancellationToken()
         stream = _PanelEventStream(
             run_id=run_id, thread_id=self.thread_id, agent_name=self.agent.name,
-            input=prompt, user=_session_user(), tool_defs=self._tool_defs, validated_args=self._validated,
+            input=prompt, user=_session_user(), conversation_id=self._conversation, tool_defs=self._tool_defs, validated_args=self._validated,
             approval_policy=self.approval_policy,
         )
         self._stream = stream
@@ -1479,8 +1482,12 @@ class AgentRunner(param.Parameterized):
             self._token.cancel()
 
     def clear(self):
-        """Forget the message history so the next run starts a new conversation."""
+        """
+        Forget the message history so the next run starts a new
+        conversation, which ends what was approved for the chat.
+        """
         self.messages = []
+        self._conversation = _new_id("conv-")
 
     def close(self):
         self.cancel()

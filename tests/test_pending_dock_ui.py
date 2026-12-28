@@ -33,7 +33,7 @@ def _ask(state, tool_call_id, timestamp, user=None, **params):
 @pytest.mark.parametrize(("width", "dark"), [(760, False), (360, True)])
 def test_approvals_wait_in_the_composer_and_the_box_is_the_reason(page, width, dark):
     chat, state = _chat(page, width=width, dark=dark)
-    _ask(state, "t1", 1.0, allow_for_chat=True)
+    _ask(state, "t1", 1.0, grant="c\x1f0\x1fpost")
     _ask(state, "t2", 2.0)
 
     dock = page.locator(".pending-dock")
@@ -63,11 +63,11 @@ def test_approvals_wait_in_the_composer_and_the_box_is_the_reason(page, width, d
 
 def test_allow_for_chat_sits_in_the_more_menu(page):
     chat, state = _chat(page)
-    _ask(state, "t1", 1.0, allow_for_chat=True)
+    _ask(state, "t1", 1.0, grant="c\x1f0\x1fpost")
 
     page.get_by_role("button", name="More decisions").click()
     page.get_by_role("menuitem", name="Allow for this chat").click()
-    wait_until(lambda: state.allowed_tools == ["post"], page)
+    wait_until(lambda: state.chat_grants == ["c\x1f0\x1fpost"], page)
     expect(page.locator(".tool-call-card", has_text="Approved for this chat")).to_have_count(1)
 
     _ask(state, "t2", 2.0)
@@ -102,3 +102,39 @@ def test_queued_follow_ups_are_edited_in_place_on_a_phone(page):
     textarea.press("Enter")
     expect(rows.nth(0)).to_contain_text("Next: split by state")
     wait_until(lambda: chat.queued == ["split by state", "and by year"], page)
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_questions_one_at_a_time_and_paused_follow_ups_on_a_phone(page, dark):
+    chat, state = _chat(page, width=350, height=760, dark=dark, callback=lambda text: None)
+    state.running = True
+    state.apply(ev.RunStarted(run_id="r"))
+    textarea = page.locator("textarea").first
+    textarea.fill("and per state?")
+    textarea.press("Enter")
+    expect(page.locator(".notice-stack")).to_contain_text("Next: and per state?")
+
+    questions = [
+        {"header": "Years", "question": "Which years?", "options": [{"label": "2022-2025"}, {"label": "2022-2026"}]},
+        {"header": "Region", "question": "Which region?", "options": [{"label": "EU"}, {"label": "US"}]},
+    ]
+    state.apply(ev.ToolCallStart(tool_call_id="q1", tool_name="ask_user_question", run_id="r"))
+    state.apply(ev.QuestionAsked(tool_call_id="q1", tool_name="ask_user_question", questions=questions, run_id="r", timestamp=1.0))
+    dock = page.locator(".pending-dock")
+    expect(dock).to_contain_text("Which years?")
+    region = dock.locator("p.MuiTypography-body1", has_text="Which region?")
+    expect(region).to_be_hidden()
+    dock.get_by_text("2022-2025", exact=True).click()
+    dock.locator(".question-next button").click()
+    expect(region).to_be_visible()
+    dock.get_by_text("EU", exact=True).click()
+    dock.locator(".question-send button").click()
+    wait_until(lambda: state.questions["q1"].status == "answered", page)
+
+    _ask(state, "t1", 2.0)
+    page.locator(".pending-dock-deny button").click()
+    wait_until(lambda: state.approvals["t1"].status == "denied", page)
+    expect(page.get_by_text("Paused: and per state?")).to_be_visible()
+    box = page.get_by_text("Paused: and per state?").bounding_box()
+    assert box["x"] + box["width"] <= 390
+    assert chat.queued == ["and per state?"]

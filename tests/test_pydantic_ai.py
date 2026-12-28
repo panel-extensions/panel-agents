@@ -766,8 +766,27 @@ async def test_approving_for_the_chat_lets_later_calls_run_without_asking(allow_
     asked = [e.tool_call_id for e in of_type(runner.state, ev.ApprovalRequested)]
     assert asked == (["call-1"] if allow_for_chat else ["call-1", "call-2"])
     assert runner.state.approvals["call-1"].allow_for_chat is allow_for_chat
-    assert runner.state.allowed_tools == (["post"] if allow_for_chat else [])
-    assert RunState.from_events(runner.state.events).allowed_tools == runner.state.allowed_tools
+    assert len(runner.state.chat_grants) == (1 if allow_for_chat else 0)
+    assert RunState.from_events(runner.state.events).chat_grants == runner.state.chat_grants
+
+
+async def test_approval_for_the_chat_ends_with_the_conversation():
+    policy = ApprovalPolicy([ApprovalRule("post", allow_for_chat=True)])
+    runner = make_runner(posting_agent(), approval_policy=policy)
+    unsubscribe = resolve_on_request(runner.state, approved=True, for_chat=True)
+    await runner.run("Post it")
+    assert len(runner.state.chat_grants) == 1
+    unsubscribe()
+
+    runner.clear()
+    resolve_on_request(runner.state, approved=True)
+    await runner.run("Post it")
+
+    asked = [e.tool_call_id for e in of_type(runner.state, ev.ApprovalRequested)]
+    assert len(asked) == 2
+    assert runner.state.chat_grants == []
+    replayed = RunState.from_events(runner.state.events)
+    assert replayed.chat_grants == [] and replayed.conversation_id == runner.state.conversation_id
 
 
 async def test_the_run_records_who_asked_and_closes_its_approvals_as_not_decided(monkeypatch):
