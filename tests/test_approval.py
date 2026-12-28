@@ -7,6 +7,7 @@ from panel_agents import RunState
 from panel_agents import events as ev
 from panel_agents.audit import AuditLog
 from panel_agents.components.approval import (
+    ApprovalAction,
     ApprovalCard,
     ApprovalQueue,
     _diff_args,
@@ -312,3 +313,31 @@ def test_audit_log_include_existing_warns_when_events_were_dropped():
     with pytest.warns(UserWarning, match="decisions among the dropped events") as record:
         AuditLog().attach(state, include_existing=True)
     assert record[0].filename == __file__
+
+
+def test_extra_actions_decide_with_the_cards_checks_then_call_back():
+    state = make_state()
+    decided = []
+    change = ApprovalAction("Change", on_decided=decided.append)
+    card = ApprovalCard(state.approvals["t1"], state, extra_actions=[change], can_approve=lambda r, u: u == "alice")
+    (button,) = card._extras.objects
+    assert button.label == "Change" and button.disabled
+    button.clicks += 1
+    assert state.approvals["t1"].status == "pending" and decided == []
+
+    card.user = "alice"
+    assert not button.disabled
+    assert card.act(change, "pick another")
+    request = state.approvals["t1"]
+    assert (request.status, request.reason) == ("denied", "pick another") and decided == [request]
+
+
+def test_a_failing_callback_keeps_the_decision():
+    state = make_state()
+
+    def boom(request):
+        raise RuntimeError("boom")
+
+    card = ApprovalCard(state.approvals["t1"], state)
+    assert card.act(ApprovalAction("Go", approve=True, on_decided=boom))
+    assert state.approvals["t1"].status == "approved"

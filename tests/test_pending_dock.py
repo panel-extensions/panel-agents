@@ -1,9 +1,11 @@
+import panel as pn
+import param
 import pytest
 from panel.util import edit_readonly
 
 from panel_agents import AgentChat, RunState
 from panel_agents import events as ev
-from panel_agents.components.approval import ApprovalCard
+from panel_agents.components.approval import ApprovalAction, ApprovalCard
 from panel_agents.components.pending_dock import PendingDock, decision_record
 from panel_agents.components.question import QuestionCard
 
@@ -544,3 +546,130 @@ def test_a_permission_refresh_keeps_the_typed_answer_and_its_form_in_step():
     assert chat.pending_dock.answering is None
     chat.can_answer = None
     assert box.value_input == "" and chat.pending_dock.card.answers == [None]
+
+
+class AskerCard(ApprovalCard):
+    """An app's approval card: a preview of its own, a Change action and only the person who asked decides."""
+
+    asked_by = param.String(default=None, allow_None=True)
+
+    read_only = param.Boolean(default=False)
+
+    def __init__(self, request=None, state=None, changed=None, **params):
+        super().__init__(request=request, state=state, can_approve=self._mine, **params)
+        self.preview = pn.ui.Typography(f"Posts to {self.request.args['channel']}", css_classes=["asker-preview"])
+        self.extra_actions = [ApprovalAction("Change", on_decided=changed)]
+
+    def _mine(self, request, user):
+        return not self.read_only and user == self.asked_by
+
+
+def asker_factory(changed=None, **params):
+    return lambda request, state: AskerCard(request, state, changed=changed, asked_by="alice", **params)
+
+
+def test_a_custom_card_docks_with_its_preview_and_actions():
+    state = make_state()
+    changed = []
+    chat = AgentChat(state, approval_factory=asker_factory(changed.append))
+    dock = chat.pending_dock
+    assert dock.kinds == ["approval", "question"]
+    ask_approval(state)
+
+    card = dock.card
+    assert isinstance(card, AskerCard) and card.embedded and not card.show_actions
+    assert dock._body.objects[0] in (card, card.__panel__()) and card.preview in card._pending_view.objects
+    assert "approval" in chat.view_for(state.tool_calls["t1"]).docked
+    assert not dock.permitted and not dock._footer.visible
+    dock.user = "alice"
+    card = dock.card
+    assert dock.permitted and dock.deciding == "t1" and dock._footer.visible
+    change, deny, approve = dock._buttons.objects
+    assert change.label == "Change" and (deny.label, approve.label) == ("Deny", "Approve")
+
+    type_text(chat.feed._widget, "wrong channel")
+    change.clicks += 1
+    request = state.approvals["t1"]
+    assert (request.status, request.reason, request.user) == ("denied", "wrong channel", "alice")
+    assert changed == [request] and chat.feed._widget.value_input == ""
+
+
+def test_the_composer_reason_reaches_a_custom_cards_approval():
+    state = make_state()
+    chat = AgentChat(state, approval_factory=asker_factory())
+    chat.pending_dock.user = "alice"
+    ask_approval(state)
+    type_text(chat.feed._widget, "fine by me")
+    assert chat.pending_dock.approve()
+    assert (state.approvals["t1"].status, state.approvals["t1"].reason) == ("approved", "fine by me")
+
+
+@pytest.mark.parametrize("who", ["bob", "read_only", "dock_refuses"])
+def test_refused_users_see_a_custom_card_read_only(who):
+    state = make_state()
+    changed = []
+    params = {"read_only": True} if who == "read_only" else {}
+    dock = PendingDock(
+        state, approval_factory=asker_factory(changed.append, **params), user="bob" if who == "bob" else "alice",
+        can_approve=(lambda request, user: False) if who == "dock_refuses" else None,
+    )
+    ask_approval(state)
+
+    assert isinstance(dock.card, AskerCard) and not dock.permitted
+    assert not dock._footer.visible and dock.deciding is None
+    assert not dock.approve() and not dock.deny()
+    change = dock._extras_for(dock.current, dock.card)[0]
+    change.clicks += 1
+    assert not dock.card.act(dock.card.extra_actions[0])
+    assert state.approvals["t1"].status == "pending" and changed == []
+
+
+def test_the_dock_hook_holds_even_when_a_card_overrides_permitted():
+    class Lenient(ApprovalCard):
+        @property
+        def permitted(self):
+            return True
+
+    state = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: Lenient(r, s), can_approve=lambda request, user: False)
+    ask_approval(state)
+    assert isinstance(dock.card, Lenient) and not dock.permitted and not dock._footer.visible
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+
+
+def test_a_view_that_cannot_be_decided_through_is_shown_without_controls():
+    state = make_state()
+    other = make_state()
+    ask_approval(other, "elsewhere")
+    views = {
+        "markdown": lambda r, s: pn.ui.Markdown("mine"),
+        "other_call": lambda r, s: ApprovalCard(other.approvals["elsewhere"], other),
+    }
+    for factory in views.values():
+        dock = PendingDock(state, approval_factory=factory)
+        ask_approval(state, f"t{id(factory)}")
+        assert dock.current is not None and not dock.permitted
+        assert not dock._footer.visible and dock.deciding is None
+        assert not dock.approve()
+    assert all(r.status == "pending" for r in [*state.approvals.values(), *other.approvals.values()])
+
+
+def test_no_key_decides_a_custom_approval():
+    state = make_state()
+    dock = PendingDock(state, approval_factory=asker_factory(), user="alice")
+    ask_approval(state)
+    assert dock.permitted and dock._keys.mode == ""
+    for msg in ({"key": "approve"}, {"key": "pick", "number": 1}, {"key": "enter", "text": "ok"}):
+        press(dock, **msg)
+    assert state.approvals["t1"].status == "pending"
+
+
+def test_changing_the_factory_rebuilds_the_docked_card():
+    state = make_state()
+    chat = AgentChat(state)
+    ask_approval(state)
+    assert type(chat.pending_dock.card) is ApprovalCard
+    chat.approval_factory = asker_factory()
+    assert isinstance(chat.pending_dock.card, AskerCard)
+    chat.approval_factory = None
+    assert chat.pending_dock.kinds == ["question"] and chat.pending_dock.current is None

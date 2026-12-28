@@ -1,4 +1,5 @@
 import panel as pn
+import param
 import pytest
 
 pytest.importorskip("playwright")
@@ -8,6 +9,7 @@ from playwright.sync_api import expect
 
 from panel_agents import AgentChat, RunState
 from panel_agents import events as ev
+from panel_agents.components.approval import ApprovalAction, ApprovalCard
 
 pytestmark = pytest.mark.ui
 
@@ -185,3 +187,49 @@ def test_digits_type_into_a_question_without_options(page):
     textarea.press("Enter")
     wait_until(lambda: state.questions["q1"].status == "answered", page)
     assert state.questions["q1"].answer_for("Year") == ["2026"]
+
+
+class PreviewCard(ApprovalCard):
+    """An app's approval card with a preview of its own, a Change action and only the person who asked deciding."""
+
+    asked_by = param.String(default="alice")
+
+    def __init__(self, request=None, state=None, changed=None, **params):
+        super().__init__(request=request, state=state, can_approve=lambda r, u: u == self.asked_by, **params)
+        self.preview = pn.ui.Typography(f"Posts the chart to {self.request.args['channel']}", css_classes=["app-preview"])
+        self.extra_actions = [ApprovalAction("Change", on_decided=changed, description="Pick another channel")]
+
+
+@pytest.mark.parametrize("user", ["alice", "bob"])
+def test_a_custom_approval_card_docks_with_its_preview_and_action(page, user):
+    changed = []
+    chat, state = _chat(page, approval_factory=lambda request, state: PreviewCard(request, state, changed=changed.append))
+    chat.pending_dock.user = user
+    _ask(state, "t1", 1.0)
+
+    dock = page.locator(".pending-dock")
+    expect(dock.locator(".app-preview")).to_contain_text("Posts the chart to #t1")
+    expect(page.locator(".tool-call-card", has_text="Waits for your OK")).to_have_count(1)
+    change = dock.locator(".pending-dock-action button", has_text="Change")
+    if user == "bob":
+        expect(change).to_be_hidden()
+        expect(page.locator(".pending-dock-approve")).to_be_hidden()
+        return
+
+    textarea = page.locator("textarea").first
+    expect(textarea).to_have_attribute("placeholder", "Reason (optional), sent with your decision")
+    textarea.fill("wrong channel")
+    for key in ("Enter", "1"):
+        textarea.press(key)
+    textarea.press_sequentially("!")
+    wait_until(lambda: chat.feed._widget.value_input == "wrong channel1!", page)
+    assert state.approvals["t1"].status == "pending"
+
+    textarea.fill("wrong channel")
+    change.click()
+    # on_decided runs once the decision went through, so waiting on it covers the status too.
+    wait_until(lambda: changed == [state.approvals["t1"]], page)
+    assert state.approvals["t1"].status == "denied"
+    assert (state.approvals["t1"].reason, state.approvals["t1"].user) == ("wrong channel", "alice")
+    expect(dock).to_be_hidden()
+    expect(textarea).to_have_value("")

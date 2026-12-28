@@ -23,7 +23,7 @@ from panel.viewable import Viewer
 from .._labels import Labels, approval_labels
 from ..security import _escape_markdown, _plain_typography
 from ..state import ApprovalRequest, QuestionRequest, RunState, _session_user
-from .approval import ApprovalCard
+from .approval import ApprovalAction, ApprovalCard
 from .question import QuestionCard
 from .tool_call import resolve_label
 
@@ -151,6 +151,12 @@ class PendingDock(Viewer):
 
     Who may decide follows the runner's policy and the ``can_approve`` or
     ``can_answer`` hooks; anyone else sees the item without its controls.
+
+    ``approval_factory`` lets an app show its own ``ApprovalCard`` subclass,
+    e.g. with an argument preview of its own and ``extra_actions`` such as
+    "Change". The dock keeps the ordering, the reason typed in
+    ``reason_input`` and the permission checks: the card's own checks and
+    the dock's ``can_approve`` must both allow a decision.
     """
 
     state = param.ClassSelector(class_=RunState, constant=True, doc="The RunState whose pending items are shown.")
@@ -160,6 +166,14 @@ class PendingDock(Viewer):
 
     can_answer = param.Callable(default=None, allow_None=True, doc="""
         Permission hook ``(request, user) -> bool`` for questions.""")
+
+    approval_factory = param.Callable(default=None, allow_None=True, doc="""
+        Callable ``(ApprovalRequest, RunState) -> ApprovalCard`` building
+        the card of each approval, e.g. ``AgentChat.approval_factory``; None
+        builds an ``ApprovalCard``. The dock embeds the card, hides its own
+        reason field and buttons and decides through it, adding its
+        ``can_approve`` to the card's. Anything else returned, or a card
+        for another call, is shown as it is, without the dock's controls.""")
 
     kinds = param.ListSelector(default=["approval", "question"], objects=["approval", "question"], doc="""
         Which waiting items the dock shows; the others are left to the
@@ -235,8 +249,11 @@ class PendingDock(Viewer):
             self._header, self._body, self._error, self._footer, self._keys, variant="outlined", sizing_mode="stretch_width",
             margin=0, css_classes=["pending-dock"], visible=False,
         )
-        self._cards: dict[str, ApprovalCard | QuestionCard] = {}
+        self._cards: dict[str, Any] = {}
+        # The request each card was built for: an app's card may follow another RunState's request object.
+        self._owners: dict[str, _Pending] = {}
         self._actions: dict[str, tuple[Any, ...]] = {}
+        self._extras: dict[str, tuple[Any, ...]] = {}
         self._shown: _Pending | None = None
         self._watcher = None
         self._generation = 0
@@ -255,7 +272,7 @@ class PendingDock(Viewer):
         return pending[self.index] if 0 <= self.index < len(pending) else None
 
     @property
-    def card(self) -> ApprovalCard | QuestionCard | None:
+    def card(self) -> Any:
         """The card showing the current item."""
         current = self.current
         return self._card_for(current) if current is not None else None
@@ -267,8 +284,8 @@ class PendingDock(Viewer):
     @property
     def permitted(self) -> bool:
         """Whether the current user may decide the item shown."""
-        card = self.card
-        return card is not None and card.permitted
+        current = self.current
+        return current is not None and self._permits(current, self._card_for(current))
 
     def step(self, delta: int):
         """Show the next (1) or previous (-1) waiting item."""
@@ -317,7 +334,24 @@ class PendingDock(Viewer):
         elif key == "pick" and self.answering is not None and isinstance(card, QuestionCard) and isinstance(msg.get("number"), int):
             card.pick_index(msg["number"])
 
-    def _decide(self, request: ApprovalRequest, approved: bool) -> bool:
+    def _drives(self, request: ApprovalRequest, card: Any) -> bool:
+        """Whether the dock decides ``request`` through ``card``: an ``ApprovalCard`` for the same call."""
+        return isinstance(card, ApprovalCard) and card.request.tool_call_id == request.tool_call_id
+
+    def _permits(self, request: _Pending, card: Any) -> bool:
+        if isinstance(request, QuestionRequest):
+            return card.permitted
+        if not self._drives(request, card) or not card.permitted:
+            return False
+        # Checked here too, so a card overriding ``permitted`` cannot drop the dock's hook.
+        if self.can_approve is None:
+            return True
+        try:
+            return bool(self.can_approve(request, self.current_user))
+        except Exception:
+            return False
+
+    def _decide(self, request: ApprovalRequest, approved: bool, action: ApprovalAction | None = None) -> bool:
         # Controls belong to one request object: a late click must not decide another shown now, even under the same id.
         current = self.current
         if (current is None or current is not request or self._shown is not request or current.status != "pending"
@@ -325,7 +359,7 @@ class PendingDock(Viewer):
             self._show_error("That request was already decided or is no longer shown.")
             return False
         card = self._card_for(current)
-        if not isinstance(card, ApprovalCard) or not card.permitted:
+        if not self._permits(current, card) or (action is not None and action not in card.extra_actions):
             return False
         self._show_error("")
         widget = self.reason_input
@@ -333,7 +367,10 @@ class PendingDock(Viewer):
         # Cleared first: deciding moves on to the next item, whose own reason the box may then hold.
         if widget is not None:
             _set_input(widget, "")
-        done = card.approve(reason) if approved else card.deny(reason)
+        if action is not None:
+            done = card.act(action, reason)
+        else:
+            done = card.approve(reason) if approved else card.deny(reason)
         if not done and widget is not None and not self._reason():
             _set_input(widget, reason)
         return done
@@ -348,14 +385,12 @@ class PendingDock(Viewer):
         self._error.param.update(object=_escape_markdown(message), visible=bool(message))
 
     def _card_for(self, request: _Pending):
-        card = self._cards.get(request.tool_call_id)
-        if card is not None and card.request is request:
+        key = request.tool_call_id
+        card = self._cards.get(key)
+        if card is not None and self._owners.get(key) is request:
             return card
         if isinstance(request, ApprovalRequest):
-            params = {"can_approve": self.can_approve, "user": self.user, "embedded": True, "show_actions": False}
-            if self.labels is not None:
-                params["labels"] = self.labels
-            card = ApprovalCard(request, self.state, **params)
+            card = self._approval_card(request)
         else:
             card = QuestionCard(
                 request, self.state, can_answer=self.can_answer, user=self.user, embedded=True, show_title=False,
@@ -365,10 +400,32 @@ class PendingDock(Viewer):
             card.param.watch(lambda e: self._sync_keys(), ["question_index"])
             # Only while shown: a hidden card's late Send or Skip must not answer it.
             card._active = lambda: self._shown is request and self.current is request
-        old = self._cards.get(request.tool_call_id)
+        old = self._cards.get(key)
         if old is not None:
-            old.release()
-        self._cards[request.tool_call_id] = card
+            _release(old)
+        self._cards[key] = card
+        self._owners[key] = request
+        return card
+
+    def _approval_card(self, request: ApprovalRequest) -> Any:
+        if self.approval_factory is None:
+            card = ApprovalCard(request, self.state)
+        else:
+            card = self.approval_factory(request, self.state)
+        if not self._drives(request, card):
+            return card
+        params: dict[str, Any] = {"embedded": True, "show_actions": False}
+        if self.user is not None and card.user is None:
+            params["user"] = self.user
+        if self.labels is not None and card.labels is None:
+            params["labels"] = self.labels
+        if (dock_hook := self.can_approve) is not None:
+            card_hook = card.can_approve
+            # Both must allow it: an app's card adds its own rules (e.g. only the person who asked) to the dock's.
+            params["can_approve"] = dock_hook if card_hook is None else (
+                lambda r, u: bool(dock_hook(r, u)) and bool(card_hook(r, u))
+            )
+        card.param.update(params)
         return card
 
     def _actions_for(self, request: ApprovalRequest) -> tuple[Any, ...]:
@@ -388,7 +445,24 @@ class PendingDock(Viewer):
         self._actions[key] = (request, actions)
         return actions
 
-    @param.depends("can_approve", "can_answer", "user", "labels", watch=True)
+    def _extras_for(self, request: ApprovalRequest, card: ApprovalCard) -> list[Any]:
+        """The buttons of the card's ``extra_actions``, made for ``request`` alone like Deny and Approve."""
+        key = request.tool_call_id
+        actions = tuple(card.extra_actions)
+        if (entry := self._extras.get(key)) is not None and entry[0] is request and entry[1] == actions:
+            return entry[2]
+        buttons = [
+            pn.ui.Button(
+                label=action.label, color=action.color, variant=action.variant, size="small", margin=(0, 2),
+                description=action.description or None, css_classes=["pending-dock-action"],
+                on_click=lambda e, a=action: self._decide(request, a.approve, a),
+            )
+            for action in actions
+        ]
+        self._extras[key] = (request, actions, buttons)
+        return buttons
+
+    @param.depends("can_approve", "can_answer", "user", "labels", "approval_factory", watch=True)
     def _propagate(self):
         # The approval cards read the hooks when built; a half-made edit is worth less than a stale permission. A
         # question still permitted keeps its card, so its answers stay in step with the typed answer in the box.
@@ -405,10 +479,11 @@ class PendingDock(Viewer):
     def _release(self, keys):
         for key in keys:
             card = self._cards.pop(key, None)
+            self._owners.pop(key, None)
             if card is not None:
-                card.release()
-                card._active = lambda: False
+                _release(card)
             self._actions.pop(key, None)
+            self._extras.pop(key, None)
 
     @param.depends("kinds", watch=True)
     def _refresh(self, *_):
@@ -422,8 +497,9 @@ class PendingDock(Viewer):
         # Keep showing the same item while others arrive; after a decision, show the oldest left.
         index = next((i for i, r in enumerate(items) if r is current), 0)
         live = {r.tool_call_id: r for r in items}
-        self._release([k for k, c in self._cards.items() if live.get(k) is not c.request])
+        self._release([k for k in self._cards if live.get(k) is not self._owners.get(k)])
         self._actions = {k: a for k, a in self._actions.items() if live.get(k) is a[0]}
+        self._extras = {k: a for k, a in self._extras.items() if live.get(k) is a[0]}
         with param.edit_constant(self):
             self.param.update(pending=items, index=index)
         self._render()
@@ -447,8 +523,15 @@ class PendingDock(Viewer):
         total = len(self.pending)
         self._stepper.visible = total > 1
         self._counter.object = f"{self.index + 1} of {total}"
-        permitted = card.permitted
-        if isinstance(current, ApprovalRequest):
+        permitted = self._permits(current, card)
+        if isinstance(current, ApprovalRequest) and not self._drives(current, card):
+            self._icon.object = "pan_tool"
+            self._title.object = f"{resolve_label(self.tool_labels.get(current.tool_name), current.args) or current.tool_name}?"
+            self._tool.param.update(object=current.tool_name, visible=False)
+            self._buttons.objects = []
+            self._footer.visible = False
+            self._watch_card(None)
+        elif isinstance(current, ApprovalRequest):
             self._icon.object = "pan_tool"
             label = resolve_label(self.tool_labels.get(current.tool_name), current.args)
             self._title.object = f"{label or current.tool_name}?"
@@ -456,8 +539,9 @@ class PendingDock(Viewer):
             labels = card.resolved_labels
             deny, approve = self._actions_for(current)
             deny.label, approve.label = labels["deny"], labels["approve_edited"] if card.is_edited else labels["approve"]
-            if self._buttons.objects != [deny, approve]:
-                self._buttons.objects = [deny, approve]
+            buttons = [*self._extras_for(current, card), deny, approve]
+            if self._buttons.objects != buttons:
+                self._buttons.objects = buttons
             self._footer.visible = permitted
             self._watch_card(card)
         else:
@@ -506,7 +590,14 @@ class PendingDock(Viewer):
             self._watcher[0].param.unwatch(self._watcher[1])
             self._watcher = None
         if card is not None:
-            self._watcher = (card, card.param.watch(lambda e: self._render(), ["edited_args", "editing"]))
+            self._watcher = (card, card.param.watch(lambda e: self._render(), ["edited_args", "editing", "extra_actions"]))
+
+
+def _release(card: Any):
+    if isinstance(card, ApprovalCard | QuestionCard):
+        card.release()
+    if isinstance(card, QuestionCard):
+        card._active = lambda: False
 
 
 def _set_input(widget, text: str):

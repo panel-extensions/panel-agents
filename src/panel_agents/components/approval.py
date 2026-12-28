@@ -13,6 +13,9 @@ import copy
 import datetime as dt
 import html
 import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import panel as pn
@@ -25,6 +28,8 @@ from ..policy import _format_timeout
 from ..security import _escape_markdown, _plain_typography, inert_markdown
 from ..state import ApprovalRequest, QuestionRequest, RunState
 from ._schema_form import SchemaForm, infer_schema, resolve_schema
+
+logger = logging.getLogger(__name__)
 
 _MISSING = object()
 
@@ -218,6 +223,36 @@ def _format_time(ts: float | None) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
 
+@dataclass(frozen=True)
+class ApprovalAction:
+    """
+    A decision of its own on an ``ApprovalCard``, beside Deny and Approve,
+    e.g. a "Change" that denies the call and opens the app's own editor.
+
+    It approves or denies the call exactly as Approve or Deny do, with the
+    same permission checks and reason, and only once the decision is made
+    calls ``on_decided`` with the request.
+    """
+
+    label: str
+    """The button's text."""
+
+    approve: bool = False
+    """Whether the action approves the call (with any edits) or denies it."""
+
+    on_decided: Callable[[ApprovalRequest], Any] | None = None
+    """Called with the request after the decision went through."""
+
+    color: str = "primary"
+    """The button's color."""
+
+    variant: str = "outlined"
+    """The button's variant."""
+
+    description: str = ""
+    """The button's tooltip."""
+
+
 class ApprovalCard(Viewer):
     """
     Review card for a single tool call awaiting human approval.
@@ -273,6 +308,15 @@ class ApprovalCard(Viewer):
         Whether the card shows its reason field and decision buttons. A
         host deciding through its own controls, such as ``PendingDock``,
         hides them and passes the reason to ``approve`` and ``deny``.""")
+
+    preview = param.Parameter(default=None, doc="""
+        An app's own view of what the call does, e.g. a chart it would
+        post, shown above the arguments while the request waits.""")
+
+    extra_actions = param.List(default=[], item_type=ApprovalAction, doc="""
+        Decisions of the card's own shown beside Deny and Approve, e.g.
+        "Change"; see ``ApprovalAction``. ``PendingDock`` shows them in its
+        footer and decides them through its own checks.""")
 
     def __init__(self, request: ApprovalRequest | None = None, state: RunState | None = None, **params):
         if request is not None:
@@ -335,8 +379,9 @@ class ApprovalCard(Viewer):
             flex_wrap="wrap", justify_content="space-between", align_items="center", gap="4px",
             sizing_mode="stretch_width", margin=0,
         )
+        self._extras = pmui.Row(margin=0)
         self._actions_row = pmui.Row(
-            pn.Spacer(sizing_mode="stretch_width"), self._deny, self._approve, sizing_mode="stretch_width", margin=0,
+            pn.Spacer(sizing_mode="stretch_width"), self._extras, self._deny, self._approve, sizing_mode="stretch_width", margin=0,
         )
         self._pending_view = pmui.Column(sizing_mode="stretch_width", margin=0)
         self._layout = pmui.Paper(
@@ -345,6 +390,7 @@ class ApprovalCard(Viewer):
         self._sync_embedded()
         self._watcher = self.request.param.watch(self._on_status, "status")
         self._reason.param.watch(lambda e: self._update_controls(), "value_input")
+        self._sync_extras()
         self._update_controls()
         self._on_status()
 
@@ -354,7 +400,7 @@ class ApprovalCard(Viewer):
             self.request.param.unwatch(self._watcher)
             self._watcher = None
 
-    @param.depends("embedded", "show_actions", watch=True)
+    @param.depends("embedded", "show_actions", "preview", watch=True)
     def _sync_embedded(self):
         self._title.visible = not self.embedded
         if self.embedded:
@@ -396,10 +442,23 @@ class ApprovalCard(Viewer):
             )
         if not self.show_actions:
             body = [o for o in body if o is not self._reason and o is not self._actions_row]
+        if self.preview is not None:
+            body.insert(body.index(self._flagged), self.preview)
         self._pending_view.objects = body
 
     def __panel__(self):
         return self._layout
+
+    @param.depends("extra_actions", watch=True)
+    def _sync_extras(self):
+        self._extras.objects = [
+            pmui.Button(
+                label=action.label, color=action.color, variant=action.variant, size="small", margin=(4, 4),
+                description=action.description or None, disabled=not self.permitted,
+                on_click=lambda e, a=action: self.act(a),
+            )
+            for action in self.extra_actions
+        ]
 
     @property
     def form(self) -> SchemaForm | None:
@@ -490,6 +549,8 @@ class ApprovalCard(Viewer):
         )
         permitted = self.permitted
         self._approve.disabled = self._deny.disabled = not permitted
+        for button in self._extras.objects:
+            button.disabled = not permitted
         self._edit_toggle.disabled = not permitted
         self._reason.disabled = not permitted
         self._policy.param.update(object=self._policy_text(labels, markdown=True), visible=not permitted)
@@ -541,6 +602,21 @@ class ApprovalCard(Viewer):
     def deny(self, reason: str | None = None) -> bool:
         """Deny the call, with ``reason`` in place of the card's own field. Returns whether it was resolved."""
         return self._resolve(False, reason)
+
+    def act(self, action: ApprovalAction, reason: str | None = None) -> bool:
+        """
+        Decide the call as ``action`` says, with ``reason`` in place of the
+        card's own field, then call its ``on_decided``. Returns whether it
+        was resolved.
+        """
+        if not self._resolve(action.approve, reason):
+            return False
+        if action.on_decided is not None:
+            try:
+                action.on_decided(self.request)
+            except Exception:
+                logger.exception("ApprovalCard: the %r action's on_decided failed.", action.label)
+        return True
 
     def _resolve(self, approved: bool, reason: str | None = None) -> bool:
         self._given_reason = reason
@@ -802,4 +878,4 @@ class ApprovalQueue(Viewer):
         return self._batch(False)
 
 
-__all__ = ["APPROVAL_LABELS", "ApprovalCard", "ApprovalQueue", "approval_factory", "approval_labels"]
+__all__ = ["APPROVAL_LABELS", "ApprovalAction", "ApprovalCard", "ApprovalQueue", "approval_factory", "approval_labels"]

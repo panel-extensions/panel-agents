@@ -1,6 +1,6 @@
 from ._schema_form import SchemaForm
 from .answer_card import AnswerAction, AnswerCard
-from .approval import ApprovalCard, ApprovalQueue, approval_factory
+from .approval import ApprovalAction, ApprovalCard, ApprovalQueue, approval_factory
 from .artifact_cell import ArtifactAction, ArtifactCell
 from .artifacts import ArtifactPane, ArtifactView
 from .chat import AgentChat, Mention
@@ -23,6 +23,7 @@ __all__ = [
     "AgentDrawer",
     "AnswerAction",
     "AnswerCard",
+    "ApprovalAction",
     "ApprovalCard",
     "ApprovalQueue",
     "ArtifactAction",

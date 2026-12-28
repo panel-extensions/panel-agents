@@ -319,10 +319,12 @@ class AgentChat(Viewer):
         call, pointing at the dock while it waits and recording the
         decision once made. While an approval waits, the input's text is
         the reason sent with the decision; what was typed before comes
-        back afterwards. Approvals stay in their cards when ``approval_factory`` is not
-        the default one, and questions when ``question_factory`` is not,
-        so a custom or None factory keeps working. A readonly chat has no
-        input and keeps them in the timeline.""")
+        back afterwards. The dock shows the cards ``approval_factory``
+        builds, deciding through them with its own checks added, see
+        ``PendingDock.approval_factory``; with no factory, approvals stay in
+        their cards. Questions stay in their cards when ``question_factory``
+        is not the default one. A readonly chat has no input and keeps them
+        in the timeline.""")
 
     mentions = param.List(default=[], item_type=Mention, doc="""
         What the next message is about, e.g. an item a person handed over
@@ -383,10 +385,10 @@ class AgentChat(Viewer):
         if not self.readonly and self.dock_pending:
             self._dock = PendingDock(
                 self.state, can_approve=self.can_approve, can_answer=self.can_answer, kinds=self._docked_kinds(),
-                reason_input=self._feed._widget, tool_labels=self.tool_labels,
+                reason_input=self._feed._widget, tool_labels=self.tool_labels, approval_factory=self.approval_factory,
             )
             self._dock.param.watch(self._sync_dock, ["pending", "index", "deciding", "answering"])
-            self.param.watch(self._propagate_dock, ["can_approve", "can_answer", "tool_labels"])
+            self.param.watch(self._propagate_dock, ["can_approve", "can_answer", "tool_labels", "approval_factory"])
             self.param.watch(lambda e: setattr(self._dock, "kinds", self._docked_kinds()), ["approval_factory", "question_factory"])
             self._feed._widget.param.watch(self._on_typing, "value_input")
         if not self.readonly:
@@ -554,12 +556,10 @@ class AgentChat(Viewer):
     def _docked_kinds(self) -> list[str]:
         if self.readonly or not self.dock_pending:
             return []
-        return [
-            kind for kind, factory, default in (
-                ("approval", self.approval_factory, default_approval_factory),
-                ("question", self.question_factory, default_question_factory),
-            ) if factory is default
-        ]
+        kinds = ["approval"] if self.approval_factory is not None else []
+        if self.question_factory is default_question_factory:
+            kinds.append("question")
+        return kinds
 
     def _sync_dock(self, *_):
         self._swap_input()
