@@ -13,6 +13,9 @@ import copy
 import datetime as dt
 import html
 import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import panel as pn
@@ -25,6 +28,8 @@ from ..policy import _format_timeout
 from ..security import _escape_markdown, _plain_typography, inert_markdown
 from ..state import ApprovalRequest, QuestionRequest, RunState
 from ._schema_form import SchemaForm, infer_schema, resolve_schema
+
+logger = logging.getLogger(__name__)
 
 _MISSING = object()
 
@@ -218,6 +223,67 @@ def _format_time(ts: float | None) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
 
+@dataclass(frozen=True)
+class ApprovalAction:
+    """
+    A decision of its own on an ``ApprovalCard``, beside Deny and Approve,
+    e.g. a "Change" that denies the call and opens the app's own editor.
+
+    It approves or denies the call exactly as Approve or Deny do, with the
+    same permission checks and reason, and only once the decision is made
+    calls ``on_decided`` with the request.
+    """
+
+    label: str
+    """The button's text."""
+
+    approve: bool = False
+    """Whether the action approves the call (with any edits) or denies it."""
+
+    on_decided: Callable[[ApprovalRequest], Any] | None = None
+    """Called with the request after the decision went through."""
+
+    color: str = "primary"
+    """The button's color."""
+
+    variant: str = "outlined"
+    """The button's variant."""
+
+    description: str = ""
+    """The button's tooltip."""
+
+    def _notify(self, request: ApprovalRequest):
+        if self.on_decided is None:
+            return
+        try:
+            self.on_decided(request)
+        except Exception:
+            logger.exception("ApprovalAction: the %r action's on_decided failed.", self.label)
+
+    def _button(self, **params) -> pn.ui.Button:
+        """A button showing the action; the host binds what a click does."""
+        return pn.ui.Button(
+            label=self.label, color=self.color, variant=self.variant, size="small",
+            description=self.description or None, **params,
+        )
+
+
+def _hook_allows(hook: Callable | None, request: ApprovalRequest, user: str | None, args: dict[str, Any] | None = None) -> bool:
+    """Whether the ``can_approve`` hook lets ``user`` decide ``request``, as edited to ``args`` if given."""
+    if hook is None:
+        return True
+    if args is not None and args is not request.args:
+        request = ApprovalRequest(
+            tool_call_id=request.tool_call_id, tool_name=request.tool_name, args=dict(args),
+            schema=request.schema, description=request.description, run_id=request.run_id,
+            labels=request.labels,
+        )
+    try:
+        return bool(hook(request, user))
+    except Exception:
+        return False
+
+
 class ApprovalCard(Viewer):
     """
     Review card for a single tool call awaiting human approval.
@@ -272,7 +338,17 @@ class ApprovalCard(Viewer):
     show_actions = param.Boolean(default=True, doc="""
         Whether the card shows its reason field and decision buttons. A
         host deciding through its own controls, such as ``PendingDock``,
-        hides them and passes the reason to ``approve`` and ``deny``.""")
+        hides them and resolves the request itself with the reason it
+        collects.""")
+
+    preview = param.Parameter(default=None, doc="""
+        An app's own view of what the call does, e.g. a chart it would
+        post, shown above the arguments while the request waits.""")
+
+    extra_actions = param.List(default=[], item_type=ApprovalAction, doc="""
+        Decisions of the card's own shown beside Deny and Approve, e.g.
+        "Change"; see ``ApprovalAction``. ``PendingDock`` shows them in its
+        footer and decides them through its own checks.""")
 
     def __init__(self, request: ApprovalRequest | None = None, state: RunState | None = None, **params):
         if request is not None:
@@ -281,6 +357,8 @@ class ApprovalCard(Viewer):
             params["state"] = state
         super().__init__(**params)
         self._given_reason: str | None = None
+        # A host's own veto, ``(args | None) -> bool``, kept apart from ``can_approve`` so replacing the hook cannot drop it.
+        self._host_check: Callable[[dict[str, Any] | None], bool] | None = None
         self._form: SchemaForm | None = None
         self._args_pane = pn.pane.HTML(_args_html(self.request.args), stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(0, 4))
         self._diff_pane = pn.pane.HTML("", stylesheets=[_STYLESHEET], sizing_mode="stretch_width", margin=(0, 4))
@@ -335,8 +413,9 @@ class ApprovalCard(Viewer):
             flex_wrap="wrap", justify_content="space-between", align_items="center", gap="4px",
             sizing_mode="stretch_width", margin=0,
         )
-        self._actions_row = pmui.Row(
-            pn.Spacer(sizing_mode="stretch_width"), self._deny, self._approve, sizing_mode="stretch_width", margin=0,
+        self._extras = pn.ui.Row(margin=0)
+        self._actions_row = pn.ui.Row(
+            pn.ui.Spacer(sizing_mode="stretch_width"), self._extras, self._deny, self._approve, sizing_mode="stretch_width", margin=0,
         )
         self._pending_view = pmui.Column(sizing_mode="stretch_width", margin=0)
         self._layout = pmui.Paper(
@@ -345,6 +424,7 @@ class ApprovalCard(Viewer):
         self._sync_embedded()
         self._watcher = self.request.param.watch(self._on_status, "status")
         self._reason.param.watch(lambda e: self._update_controls(), "value_input")
+        self._sync_extras()
         self._update_controls()
         self._on_status()
 
@@ -354,7 +434,7 @@ class ApprovalCard(Viewer):
             self.request.param.unwatch(self._watcher)
             self._watcher = None
 
-    @param.depends("embedded", "show_actions", watch=True)
+    @param.depends("embedded", "show_actions", "preview", watch=True)
     def _sync_embedded(self):
         self._title.visible = not self.embedded
         if self.embedded:
@@ -396,10 +476,20 @@ class ApprovalCard(Viewer):
             )
         if not self.show_actions:
             body = [o for o in body if o is not self._reason and o is not self._actions_row]
+        if self.preview is not None:
+            body.insert(body.index(self._flagged), self.preview)
         self._pending_view.objects = body
 
     def __panel__(self):
         return self._layout
+
+    @param.depends("extra_actions", "show_actions", watch=True)
+    def _sync_extras(self):
+        # A host deciding through its own controls shows the actions itself.
+        self._extras.objects = [
+            action._button(margin=(4, 4), disabled=not self._effective_permitted(), on_click=lambda e, a=action: self.act(a))
+            for action in self.extra_actions
+        ] if self.show_actions else []
 
     @property
     def form(self) -> SchemaForm | None:
@@ -425,18 +515,18 @@ class ApprovalCard(Viewer):
         if args is not request.args and check is not None and check(request, self.current_user, args, True):
             # The runner validates edits with the tool's own validator before the policy sees them.
             return False
-        if self.can_approve is None:
+        return _hook_allows(self.can_approve, request, self.current_user, args)
+
+    def _host_allows(self, args: dict[str, Any] | None = None) -> bool:
+        if self._host_check is None:
             return True
-        if args is not request.args:
-            request = ApprovalRequest(
-                tool_call_id=request.tool_call_id, tool_name=request.tool_name, args=dict(args),
-                schema=request.schema, description=request.description, run_id=request.run_id,
-                labels=request.labels,
-            )
         try:
-            return bool(self.can_approve(request, self.current_user))
+            return bool(self._host_check(args))
         except Exception:
             return False
+
+    def _effective_permitted(self) -> bool:
+        return self._host_allows() and self.permitted
 
     @property
     def is_edited(self) -> bool:
@@ -488,8 +578,13 @@ class ApprovalCard(Viewer):
             label=labels["edit"],
             description="Edit the arguments before approving" if _is_default(labels, "approve") else "Edit the arguments first",
         )
-        permitted = self.permitted
+        permitted = self._effective_permitted()
+        if not permitted and self.editing and self._host_check is not None:
+            # A host that refuses the user takes the editor away too, not only its decision controls.
+            self.editing = False
         self._approve.disabled = self._deny.disabled = not permitted
+        for button in self._extras.objects:
+            button.disabled = not permitted
         self._edit_toggle.disabled = not permitted
         self._reason.disabled = not permitted
         self._policy.param.update(object=self._policy_text(labels, markdown=True), visible=not permitted)
@@ -516,7 +611,7 @@ class ApprovalCard(Viewer):
     def _check(self, approved: bool) -> str | None:
         if self.request.status != "pending":
             return "This request has already been resolved."
-        if not self.permitted:
+        if not self._effective_permitted():
             return self._policy_text(self.resolved_labels)
         mode = self.require_reason
         needs_reason = mode == "always" or (mode == "deny" and not approved) or (mode == "edit" and approved and self.is_edited)
@@ -527,7 +622,7 @@ class ApprovalCard(Viewer):
         self._reason.error_state = False
         if approved and self.editing and self._form is not None and self._form.validate():
             return "Fix the highlighted arguments before approving." if _is_default(self.resolved_labels, "approve") else "Fix the highlighted arguments first."
-        if approved and self.is_edited and not self._allows(self.edited_args):
+        if approved and self.is_edited and not (self._allows(self.edited_args) and self._host_allows(self.edited_args)):
             return f"You are not permitted to {_lower(self.resolved_labels['approve'])} the call with these arguments."
         return None
 
@@ -541,6 +636,17 @@ class ApprovalCard(Viewer):
     def deny(self, reason: str | None = None) -> bool:
         """Deny the call, with ``reason`` in place of the card's own field. Returns whether it was resolved."""
         return self._resolve(False, reason)
+
+    def act(self, action: ApprovalAction, reason: str | None = None) -> bool:
+        """
+        Decide the call as ``action`` says, with ``reason`` in place of the
+        card's own field, then call its ``on_decided``. Returns whether it
+        was resolved.
+        """
+        if not self._resolve(action.approve, reason):
+            return False
+        action._notify(self.request)
+        return True
 
     def _resolve(self, approved: bool, reason: str | None = None) -> bool:
         self._given_reason = reason
@@ -802,4 +908,4 @@ class ApprovalQueue(Viewer):
         return self._batch(False)
 
 
-__all__ = ["APPROVAL_LABELS", "ApprovalCard", "ApprovalQueue", "approval_factory", "approval_labels"]
+__all__ = ["APPROVAL_LABELS", "ApprovalAction", "ApprovalCard", "ApprovalQueue", "approval_factory", "approval_labels"]

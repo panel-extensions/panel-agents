@@ -231,6 +231,50 @@ runner = AgentRunner(agent, approval_policy=ApprovalPolicy(["post_message", "del
 chat = AgentChat(runner=runner, tool_labels={"post_message": "Post to Slack"})
 ```
 
-Who may decide follows the runner's approval policy and the chat's `can_approve` and `can_answer` hooks, as in the cards; anyone else sees the docked item without its controls. A custom or None `approval_factory` or `question_factory` keeps those items inside the tool calls, and `dock_pending=False` keeps them all there.
+Who may decide follows the runner's approval policy and the chat's `can_approve` and `can_answer` hooks, as in the cards; anyone else sees the docked item without its controls. A None `approval_factory` or a custom `question_factory` keeps those items inside the tool calls, and `dock_pending=False` keeps them all there.
+
+### Custom approval cards in the dock
+
+An app with an approval card of its own keeps it in the dock: the dock shows the `ApprovalCard` that `approval_factory` builds, while it still owns the order and the stepper, the input as the reason, the decision buttons and who may decide. Give the card a `preview` of what the call does, shown above the arguments, and `extra_actions` for decisions of its own beside Deny and Approve, such as a Change that denies the call and opens the app's editor. Its own `can_approve` can narrow who decides, here to the person who started the run:
+
+```python
+import panel as pn
+
+from panel_agents import AgentChat, ApprovalAction, ApprovalCard
+
+# Filled by the app where it starts each run for a signed-in user, never from what the model sends.
+started_by: dict[str, str] = {}
+
+channel_picker = pn.ui.Select(label="Channel", options=["#ops", "#data"], visible=False)
+
+
+def started_it(request, user):
+    requester = started_by.get(request.run_id)
+    return requester is not None and user == requester
+
+
+def open_channel_picker(request):
+    channel_picker.param.update(value=request.args.get("channel"), visible=True)
+
+
+def approval_card(request, state):
+    card = ApprovalCard(request, state, can_approve=started_it)
+    if request.tool_name == "post_message":
+        # The channel is the model's choice: shown as plain text, never as Markdown or HTML.
+        card.preview = pn.ui.Str(f"Posts the chart to {request.args.get('channel', 'no channel')}")
+        card.extra_actions = [ApprovalAction("Change", on_decided=open_channel_picker)]
+    return card
+
+
+chat = AgentChat(runner=runner, approval_factory=approval_card)
+
+pn.ui.Column(chat, channel_picker).servable()
+```
+
+The dock embeds the card and hides its reason field and buttons; Deny, Approve and each extra action sit in the dock's footer and decide with the reason typed in the input. An `ApprovalAction` approves or denies exactly as those do, and calls `on_decided` with the request only once the decision went through.
+
+The card can narrow who decides but not widen it. The dock decides as its own `user` (the session's user by default), only the request it shows and only on its own `RunState`, and resolves it itself rather than through the card. The dock calls the card's `can_approve` and the chat's itself, each with the edited arguments for an edited call, and a card's override of `permitted` can only add a refusal; and the runner's policy still checks the decision in `RunState.resolve_approval`. If the card, its hooks, its request or the user changes between the click and the decision, nothing is decided and the typed reason stays with that request. A refused user sees the card without the footer and cannot edit its arguments. The factory must return an `ApprovalCard` for the request and state it is given, with `user` unset or equal to the dock's and its own buttons hidden; anything else, a wrapped card or a Markdown pane say, is never mounted, and the dock says the call cannot be decided there. An app whose approvals are not `ApprovalCard`s keeps them in the tool calls with `dock_pending=False`. No key decides an approval: Enter and the digit shortcuts only answer questions.
+
+The `preview` is the app's own content and is shown as it is. Keep decision controls out of it, since only the dock's footer applies the dock's checks, and render the call's arguments, which the model chose, as plain text as above.
 
 An `AgentDrawer` floats the same notices at the bottom centre of the page while it is closed. For a page with no chat on screen, place a stack yourself with `NoticeStack(placement="detached")`, or one that follows another with `NoticeStack(source=chat.notices, placement="detached")`.
