@@ -1013,3 +1013,86 @@ def test_a_card_built_editing_stays_open_for_a_permitted_user():
     dock = PendingDock(state, user="alice", approval_factory=lambda r, s: ApprovalCard(r, s, editing=True))
     ask_approval(state, schema=SCHEMA)
     assert dock.permitted and dock.card.editing
+
+
+def test_enter_with_text_types_it_as_the_answer_first():
+    state = make_state()
+    chat = AgentChat(state)
+    dock = chat.pending_dock
+    assert not dock.enter("text")
+    ask_question(state)
+    assert dock.answering == "q1"
+    assert dock.enter("2021 only")
+    assert state.questions["q1"].status == "answered"
+
+
+def test_decision_record_for_a_question_waiting_on_the_runs_answerer_and_a_skipped_one():
+    state = make_state()
+    state.apply(ev.ToolCallStart(tool_call_id="q1", tool_name="ask_user_question", run_id="r"))
+    state.apply(ev.QuestionAsked(tool_call_id="q1", tool_name="ask_user_question", questions=QUESTIONS, run_id="r", answerable=False))
+    assert decision_record(state.questions["q1"]).verdict == "Waits for the run's answerer"
+
+    ask_question(state, "q2")
+    state.cancel_question("q2", user="alice")
+    assert decision_record(state.questions["q2"]).verdict == "Skipped"
+
+
+def test_a_card_whose_permitted_raises_is_not_permitted():
+    class Broken(ApprovalCard):
+        broken = False
+
+        @property
+        def permitted(self):
+            if self.broken:
+                raise RuntimeError("boom")
+            return super().permitted
+
+    state = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: Broken(r, s))
+    ask_approval(state)
+    dock.card.broken = True
+    assert not dock.permitted and not dock.approve()
+    assert state.approvals["t1"].status == "pending"
+
+
+def test_a_refused_resolution_is_shown_on_the_card(monkeypatch):
+    state = make_state()
+    dock = PendingDock(state)
+    ask_approval(state)
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("not yours")
+
+    monkeypatch.setattr(state, "resolve_approval", refuse)
+    assert not dock.approve()
+    assert dock.card.error == "not yours"
+
+
+def test_a_resolution_that_leaves_the_request_pending_is_not_a_decision(monkeypatch):
+    state = make_state()
+    dock = PendingDock(state)
+    ask_approval(state)
+    monkeypatch.setattr(state, "resolve_approval", lambda *args, **kwargs: None)
+    assert not dock.approve()
+    assert state.approvals["t1"].status == "pending"
+
+
+def test_the_runners_check_and_a_raising_card_both_refuse_edited_arguments():
+    state = make_state()
+    dock = PendingDock(state, approval_factory=lambda r, s: ApprovalCard(r, s))
+    ask_approval(state)
+    card = dock.card
+    edit_channel(card, "#data")
+    state._decision_check = lambda request, user, args, edited: "no edits"
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+
+    state._decision_check = None
+    card._allows = lambda args: 1 / 0
+    assert not dock.approve() and state.approvals["t1"].status == "pending"
+
+
+def test_the_docks_labels_reach_a_factory_built_card():
+    state = make_state()
+    dock = PendingDock(state, labels={"approve": "Ship it", "approved": "Shipped"}, approval_factory=lambda r, s: ApprovalCard(r, s))
+    ask_approval(state)
+    assert dock.card.resolved_labels["approve"] == "Ship it"
